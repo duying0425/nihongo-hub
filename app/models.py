@@ -185,3 +185,33 @@ class MasterySettingsUpdate(BaseModel):
     desired_retention: float | None = Field(None, ge=0.7, le=0.98)
     mastered_spot_check_ratio: float | None = Field(None, ge=0.0, le=0.5)
     daily_exam_default_size: int | None = Field(None, ge=3, le=60)
+
+
+class LessonPlanRequest(BaseModel):
+    jlpt_level: str = Field(
+        "auto",
+        description="目标学习等级：N5 / N4 / N3 / N2 / N1 / auto（自动按当前活跃学习进度推荐最合适的下一级别）",
+    )
+    vocab_count: int = Field(6, ge=0, le=20, description="抽取未学新词+动词数量（优先高频）")
+    grammar_count: int = Field(2, ge=0, le=10, description="抽取未学新语法数量（尽量按同主题成组抽取便于对比）")
+    focus: Literal["balanced", "grammar_focus", "vocab_focus", "verb_focus", "topic"] = "balanced"
+    topic: str = Field("", description="可选主题关键词（如 原因 / 逆接 / 时间 / 推测 / 敬语 / 职场 / 感情）")
+    include_review_bridge: bool = Field(True, description="是否附带 2~3 个已学/待巩固旧词条供串联进情景短文")
+    source_ai: str = Field("external_ai", description="发起领学的 AI 客户端，如 gemini / claude / codex")
+
+
+class LessonItemOutcome(BaseModel):
+    item_id: int
+    outcome: Literal["learned", "struggled", "already_known", "already_mastered", "skip"] = "learned"
+    personal_note: str = ""
+    extra_examples: list[ExampleSentence | str] = Field(default_factory=list)
+
+
+class LessonCompleteRequest(BaseModel):
+    source_ai: str = Field("external_ai", description="完成领学的 AI 客户端")
+    summary: str = Field("", description="本课学习总结或老师点评")
+    dialogue_ja: str = Field("", description="本课串联新词与语法的情景短文或对话（可选保存供回顾）")
+    item_outcomes: list[LessonItemOutcome] = Field(
+        default_factory=list,
+        description="逐项记录掌握结果；若留空则默认将本课全部新知识点标记为 learned 进入次日 FSRS 巩固队列",
+    )

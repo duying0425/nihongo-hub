@@ -175,6 +175,25 @@ CREATE TABLE IF NOT EXISTS oauth_tokens (
     revoked INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS lessons (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    jlpt_level TEXT NOT NULL DEFAULT 'N3',
+    focus TEXT NOT NULL DEFAULT 'balanced',
+    topic TEXT NOT NULL DEFAULT '',
+    source_ai TEXT NOT NULL DEFAULT 'external_ai',
+    status TEXT NOT NULL DEFAULT 'in_progress',
+    item_ids_json TEXT NOT NULL DEFAULT '[]',
+    bridge_item_ids_json TEXT NOT NULL DEFAULT '[]',
+    outcomes_json TEXT NOT NULL DEFAULT '[]',
+    summary TEXT NOT NULL DEFAULT '',
+    dialogue_ja TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    completed_at TEXT DEFAULT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_lessons_status ON lessons(status, created_at);
 """
 
 

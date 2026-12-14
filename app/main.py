@@ -24,6 +24,8 @@ from app.models import (
     IngestRequest,
     KnowledgeItemInput,
     KnowledgeUpdateRequest,
+    LessonCompleteRequest,
+    LessonPlanRequest,
     MasterySettingsUpdate,
     QuickReviewRequest,
     StatusUpdateRequest,
@@ -31,18 +33,22 @@ from app.models import (
 )
 from app.seed.reference_tables import ALL_REFERENCE_TABLES
 from app.service import (
+    complete_ai_lesson,
     create_exam,
     create_single_knowledge_item,
     get_exam_detail,
     get_knowledge_item,
     get_learning_dashboard,
+    get_lesson_detail,
     get_mastery_settings,
     get_review_candidates,
     ingest_study_notes,
     list_captures,
     list_exams,
+    list_lessons,
     list_mistakes,
     lookup_knowledge,
+    plan_ai_lesson,
     record_quick_review,
     submit_exam_grading,
     submit_web_exam,
@@ -308,6 +314,28 @@ def create_app(db_path: Path | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Exam not found")
         return detail
 
+    @app.get("/api/v1/lessons")
+    def api_list_lessons(limit: int = Query(20, ge=1, le=100)) -> list[dict[str, Any]]:
+        return list_lessons(limit=limit, db_path=db_path)
+
+    @app.post("/api/v1/lessons/plan")
+    def api_plan_lesson(payload: LessonPlanRequest) -> dict[str, Any]:
+        return plan_ai_lesson(payload, db_path=db_path)
+
+    @app.get("/api/v1/lessons/{lesson_id}")
+    def api_get_lesson(lesson_id: int) -> dict[str, Any]:
+        detail = get_lesson_detail(lesson_id, db_path=db_path)
+        if not detail:
+            raise HTTPException(status_code=404, detail="Lesson not found")
+        return detail
+
+    @app.post("/api/v1/lessons/{lesson_id}/complete")
+    def api_complete_lesson(lesson_id: int, payload: LessonCompleteRequest) -> dict[str, Any]:
+        res = complete_ai_lesson(lesson_id, payload, db_path=db_path)
+        if not res:
+            raise HTTPException(status_code=404, detail="Lesson not found")
+        return res
+
     @app.get("/api/v1/references")
     def api_references() -> dict[str, Any]:
         return ALL_REFERENCE_TABLES
@@ -358,6 +386,12 @@ def create_app(db_path: Path | None = None) -> FastAPI:
                 "请先用 nihongo-hub 的 lookup_knowledge 查一下我系统里是否已有记录及掌握状态，\n"
                 "然后帮我逐项拆解讲透，并调用 ingest_study_notes 把提取到的知识点和疑问卡片写入系统（如果原为已学会但这次我又忘了，请设 mark_confused=true），\n"
                 "最后把系统的入库回执告诉我。"
+            ),
+            "ai_lesson_prompt": (
+                "请开启今天的 Nihongo Hub AI 私教领学课：调用 tool_start_ai_lesson(jlpt_level='auto', vocab_count=6, grammar_count=2, focus='balanced') "
+                "从我还没学过的 N5-N1 知识库里按高频和同主题抽一节新课（也可以让我指定级别或主题）。\n"
+                "先逐项把语法接续/语感辨析、动词自他与搭配、高频词读音声调讲透；再把本课新知识与旧词串成一段地道日语情景对话带我读；"
+                "接着出 2-3 道轻量的随堂互动造句/选词小练习；等我答完消化后，调用 tool_complete_ai_lesson 把掌握情况写回系统，自动纳入次日 FSRS 巩固队列。"
             ),
             "ai_exam_prompt": (
                 "请调用 nihongo-hub 的 get_review_candidates(limit=12, focus_mode='balanced') 获取我今天最该巩固的日语知识点，"

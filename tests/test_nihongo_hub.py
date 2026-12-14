@@ -563,3 +563,186 @@ def test_mcp_oauth2_pkce_dcr_flow(temp_db: Path, monkeypatch: pytest.MonkeyPatch
         assert tok2.status_code == 200
         assert tok2.json()["access_token"].startswith("nhat_")
         assert tok2.json()["refresh_token"].startswith("nhrt_")
+
+
+def test_ai_guided_lesson_mode_and_mcp(temp_db: Path):
+    """End-to-end AI Tutor Guided Lesson flow: plan high-freq + thematic grammar -> complete -> FSRS schedule."""
+    # Seed unseen N2 items (high/low freq vocab + verbs + grouped grammar) plus 1 active bridge item
+    ingest_study_notes(
+        IngestRequest(
+            source_ai="seed",
+            raw_input="lesson seed",
+            items=[
+                KnowledgeItemInput(
+                    item_type="vocab",
+                    term="低頻語",
+                    reading="ていひんご",
+                    jlpt_level="N2",
+                    meaning_zh="低频测试词",
+                    tags=["N2", "N2低频"],
+                    extra={"frequency_tier": "低频"},
+                    initial_status="unseen",
+                ),
+                KnowledgeItemInput(
+                    item_type="vocab",
+                    term="把握",
+                    reading="はあく",
+                    jlpt_level="N2",
+                    meaning_zh="把握、掌握",
+                    tags=["N2", "N2高频"],
+                    extra={"frequency_tier": "高频"},
+                    initial_status="unseen",
+                ),
+                KnowledgeItemInput(
+                    item_type="verb",
+                    term="見直す",
+                    reading="みなおす",
+                    jlpt_level="N2",
+                    meaning_zh="重新审视、复查",
+                    tags=["N2", "N2高频"],
+                    extra={"frequency_tier": "高频", "verb_group": "五段", "transitivity": "他"},
+                    initial_status="unseen",
+                ),
+                KnowledgeItemInput(
+                    item_type="verb",
+                    term="割り切る",
+                    reading="わりきる",
+                    jlpt_level="N2",
+                    meaning_zh="想得开、干脆区分",
+                    tags=["N2", "N2中频"],
+                    extra={"frequency_tier": "中频", "verb_group": "五段", "transitivity": "他"},
+                    initial_status="unseen",
+                ),
+                KnowledgeItemInput(
+                    item_type="grammar",
+                    term="～ものだから",
+                    jlpt_level="N2",
+                    meaning_zh="因为（带解释语气）",
+                    tags=["N2", "原因与理由"],
+                    extra={"grammar_type": "原因・理由", "structure": "普通形 + ものだから"},
+                    initial_status="unseen",
+                ),
+                KnowledgeItemInput(
+                    item_type="grammar",
+                    term="～ばかりに",
+                    jlpt_level="N2",
+                    meaning_zh="正因为…导致坏结果",
+                    tags=["N2", "原因与理由"],
+                    extra={"grammar_type": "原因・理由", "structure": "普通形 + ばかりに"},
+                    initial_status="unseen",
+                ),
+                KnowledgeItemInput(
+                    item_type="vocab",
+                    term="進捗",
+                    reading="しんちょく",
+                    jlpt_level="N2",
+                    meaning_zh="进展",
+                    initial_status="learning",
+                ),
+            ],
+        ),
+        db_path=temp_db,
+    )
+
+    app = create_app(db_path=temp_db)
+    with TestClient(app) as client:
+        mcp_headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        }
+        # 1. Verify MCP exposes the new lesson tools
+        tools_resp = client.post(
+            "/mcp",
+            headers=mcp_headers,
+            json={"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {}},
+        )
+        assert tools_resp.status_code == 200
+        tool_names = [t["name"] for t in tools_resp.json()["result"]["tools"]]
+        assert "tool_start_ai_lesson" in tool_names
+        assert "tool_complete_ai_lesson" in tool_names
+        assert "tool_list_lessons" in tool_names
+
+        # 2. Start an AI lesson via MCP
+        start_resp = client.post(
+            "/mcp",
+            headers=mcp_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "tool_start_ai_lesson",
+                    "arguments": {
+                        "jlpt_level": "N2",
+                        "vocab_count": 3,
+                        "grammar_count": 2,
+                        "source_ai": "gemini",
+                    },
+                },
+            },
+        )
+        assert start_resp.status_code == 200
+        lesson = json.loads(start_resp.json()["result"]["content"][0]["text"])
+        assert lesson["jlpt_level"] == "N2"
+        assert lesson["new_items_count"] == 5
+        # High-frequency vocab/verb prioritized over 低頻語
+        terms = [x["term"] for x in lesson["new_items"]]
+        assert "把握" in terms
+        assert "見直す" in terms
+        assert "割り切る" in terms
+        assert "低頻語" not in terms
+        # Thematic grammar paired together
+        assert "~ものだから" in terms and "~ばかりに" in terms
+        # Existing active item attached as spiral review bridge
+        assert any(b["term"] == "進捗" for b in lesson["bridge_review_items"])
+
+        # 3. Complete the lesson with mixed outcomes via MCP
+        id_by_term = {x["term"]: x["id"] for x in lesson["new_items"]}
+        complete_resp = client.post(
+            "/mcp",
+            headers=mcp_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "tool_complete_ai_lesson",
+                    "arguments": {
+                        "lesson_id": lesson["lesson_id"],
+                        "source_ai": "gemini",
+                        "summary": "学习了原因表达与两个高频职场动词",
+                        "dialogue_ja": "進捗を見直すものだから、全体の状況を把握できた。",
+                        "item_outcomes": [
+                            {"item_id": id_by_term["~ものだから"], "outcome": "learned", "personal_note": "带解释委婉语气"},
+                            {"item_id": id_by_term["~ばかりに"], "outcome": "struggled"},
+                            {"item_id": id_by_term["見直す"], "outcome": "already_known"},
+                            {"item_id": id_by_term["把握"], "outcome": "already_mastered"},
+                            {"item_id": id_by_term["割り切る"], "outcome": "skip"},
+                        ],
+                    },
+                },
+            },
+        )
+        assert complete_resp.status_code == 200
+        done = json.loads(complete_resp.json()["result"]["content"][0]["text"])
+        assert done["status"] == "completed"
+        assert len(done["receipt"]["entered_learning"]) == 1
+        assert len(done["receipt"]["flagged_struggled"]) == 1
+        assert len(done["receipt"]["marked_familiar"]) == 1
+        assert len(done["receipt"]["marked_mastered"]) == 1
+        assert len(done["receipt"]["skipped"]) == 1
+
+        # Verify DB states updated accurately
+        assert get_knowledge_item(id_by_term["~ものだから"], db_path=temp_db)["status"] == "learning"
+        assert get_knowledge_item(id_by_term["~ばかりに"], db_path=temp_db)["status"] == "learning"
+        assert get_knowledge_item(id_by_term["見直す"], db_path=temp_db)["status"] == "familiar"
+        assert get_knowledge_item(id_by_term["把握"], db_path=temp_db)["status"] == "mastered"
+        assert get_knowledge_item(id_by_term["割り切る"], db_path=temp_db)["status"] == "unseen"
+
+        # Verify lesson detail & dashboard exposure
+        detail = client.get(f"/api/v1/lessons/{lesson['lesson_id']}").json()
+        assert detail["status"] == "completed"
+        assert "見直す" in detail["dialogue_ja"]
+        dash = client.get("/api/v1/dashboard").json()
+        assert dash["totals"]["lessons_completed"] == 1
+        assert len(dash["recent_lessons"]) == 1

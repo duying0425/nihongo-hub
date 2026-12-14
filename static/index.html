@@ -105,6 +105,13 @@
 
             <div class="divider"></div>
             <div class="card-head" style="margin-top:12px;">
+              <h3>近期 AI 私教领学课</h3>
+              <button class="btn btn-sm btn-ghost" id="btnCopyAiLessonPrompt">📋 复制领学指令</button>
+            </div>
+            <div id="recentLessonsList" class="stack-list"></div>
+
+            <div class="divider"></div>
+            <div class="card-head" style="margin-top:12px;">
               <h3>近期新毕业 / 已学会</h3>
             </div>
             <div id="recentGraduatedList" class="chip-wrap"></div>
@@ -418,6 +425,17 @@
           <button type="submit" class="btn btn-primary">保存</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Modal: Lesson Detail -->
+  <div id="lessonModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="lessonModalTitle">AI 领学课程详情</h2>
+        <button class="icon-btn" id="btnCloseLessonModal">✕</button>
+      </div>
+      <div id="lessonModalBody" class="stack-list"></div>
     </div>
   </div>
 

@@ -12,17 +12,23 @@ from app.models import (
     ExamCreateRequest,
     ExamGradingRequest,
     IngestRequest,
+    LessonCompleteRequest,
+    LessonPlanRequest,
     StatusUpdateRequest,
 )
 from app.service import (
+    complete_ai_lesson,
     create_exam,
     get_exam_detail,
     get_learning_dashboard,
+    get_lesson_detail,
     get_review_candidates,
     ingest_study_notes,
     list_exams,
+    list_lessons,
     list_mistakes,
     lookup_knowledge,
+    plan_ai_lesson,
     submit_exam_grading,
     update_knowledge_status,
 )
@@ -34,8 +40,8 @@ except ImportError:
 
 
 MCP_INSTRUCTIONS = """
-你是用户的日语学习与巩固系统「Nihongo Hub」的专属 AI 协作者。
-你可以代表用户完成以下两大核心自动化闭环：
+你是用户的日语学习与巩固系统「Nihongo Hub」的专属 AI 协作者与日语私教。
+你可以代表用户完成以下三大核心自动化闭环：
 
 【闭环一：遇到日语内容时的识别、解析与入库】
 1. 当用户发送日语例句、截图转录、生词、语法疑问或与记忆冲突的点时：
@@ -55,6 +61,20 @@ MCP_INSTRUCTIONS = """
    - 如需核对原题或 Web 端作答内容，先调用 `get_exam_detail`；
    - 逐题批改后，调用 `submit_exam_grading` 写入每题对错、得分、FSRS 评级（1=错/忘, 2=勉强对, 3=正确, 4=熟练）、错因与解析；
    - 系统会自动按 FSRS 与毕业规则更新所有关联知识点的掌握度，请将返回战报中的「新毕业为已学会」「状态升级」「回炉重点巩固」清单清晰展示给用户。
+
+【闭环三：AI 私教领学模式（主动学新词与新语法）】
+1. 当用户说“带我学新课 / 今天学点 N2 / 学新语法 / 学新词 / 上一节日语课”时：
+   - 调用 `tool_start_ai_lesson` 从 N5–N1 未学基座（`unseen`）中按「高频优先 + 语法同主题成组 + 旧词串联」生成一节结构化课程（可按用户口头要求传入 `jlpt_level`、`vocab_count`、`grammar_count`、`focus`、`topic`；不指定时传 `jlpt_level="auto"` 自动匹配当前主攻级别）。
+   - 像优秀私教一样分步带学，避免一次性倾倒枯燥列表：
+     ① 简明列出本课目标，先讲同主题新语法的接续、核心语感与彼此区别，再讲动词（自他/五段一段/常见搭配）与高频词（读音/声调/记忆钩子）；如果用户反馈某词早就会了，记下来准备标为 `already_known` 或 `already_mastered`。
+     ② 把本课新词、新语法与返回的 `bridge_review_items`（旧词）自然编成一段贴近生活或职场的地道日语短文/对话（附中文翻译），帮助在真实语境中内化。
+     ③ 出 2～3 道轻量的随堂互动小练（如口头选词、微翻译或造句），等用户回应并逐一点评纠偏。
+   - 当用户学完或答完随堂小练后，调用 `tool_complete_ai_lesson(lesson_id=..., item_outcomes=..., summary=..., dialogue_ja=...)` 结算本课：
+     * 新学消化良好 → `outcome="learned"`（激活进入 `learning`，自动安排次日 FSRS 巩固复习）
+     * 觉得吃力/随堂做错 → `outcome="struggled"`（优先安排 12 小时/次日重点复测）
+     * 用户表示本来就会 → `outcome="already_known"`（直接进 `familiar`）或 `already_mastered`（直接毕业为 `mastered`）
+     * 暂不想学 → `outcome="skip"`（保持 `unseen` 不污染活跃池）
+   - 结算后把系统回执（几条进入次日复习、几条直接毕业、本课进度与下次推荐主题）简洁告知用户。
 """.strip()
 
 
@@ -277,6 +297,78 @@ def build_mcp_server() -> Any:
         return json.dumps(res, ensure_ascii=False)
 
     @mcp.tool()
+    def tool_start_ai_lesson(
+        jlpt_level: str = "auto",
+        vocab_count: int = 6,
+        grammar_count: int = 2,
+        focus: str = "balanced",
+        topic: str = "",
+        include_review_bridge: bool = True,
+        source_ai: str = "external_ai",
+    ) -> str:
+        """
+        【AI 领学模式】从 N5–N1 未学基座（unseen）中按高频优先、语法同主题成组的方式规划一节新课，并附带 2-3 个旧词供情景串联。
+        - jlpt_level: auto | N5 | N4 | N3 | N2 | N1（auto 会自动选择当前最活跃且仍有未学内容的级别）
+        - vocab_count: 抽取未学新词+动词数量（默认 6，按 高频 > 中频 > 低频 排序）
+        - grammar_count: 抽取未学新语法数量（默认 2，尽量同主题成组便于对比辨析）
+        - focus: balanced | grammar_focus | vocab_focus | verb_focus | topic
+        - topic: 可选主题关键词（如 原因 / 逆接 / 时间 / 推测 / 敬语 / 职场）
+        """
+        payload = LessonPlanRequest(
+            jlpt_level=jlpt_level,
+            vocab_count=vocab_count,
+            grammar_count=grammar_count,
+            focus=focus,  # type: ignore[arg-type]
+            topic=topic,
+            include_review_bridge=include_review_bridge,
+            source_ai=source_ai,
+        )
+        if REMOTE_API_URL:
+            res = _proxy_request("POST", "/api/v1/lessons/plan", body=payload.model_dump())
+        else:
+            res = plan_ai_lesson(payload)
+        return json.dumps(res, ensure_ascii=False)
+
+    @mcp.tool()
+    def tool_complete_ai_lesson(
+        lesson_id: int,
+        item_outcomes: list[dict[str, Any]] | None = None,
+        summary: str = "",
+        dialogue_ja: str = "",
+        source_ai: str = "external_ai",
+    ) -> str:
+        """
+        【AI 领学结课】在完成讲解与随堂互动后调用，把本课新知识点正式激活进入 FSRS 复习队列（次日自动进入每日考卷）。
+        item_outcomes 每项字段（留空则默认将本课全部新项标为 learned）:
+          - item_id (int, 必填)
+          - outcome: learned (学懂，次日巩固) | struggled (吃力/做错，12h优先复测) | already_known (原本就认识，直接进 familiar) | already_mastered (已滚瓜烂熟，直接毕业 mastered) | skip (暂不激活，保持 unseen)
+          - personal_note (str, 可选记忆技巧/笔记)
+          - extra_examples (list, 可选把本课新造的例句补充进词条)
+        """
+        payload = LessonCompleteRequest(
+            source_ai=source_ai,
+            summary=summary,
+            dialogue_ja=dialogue_ja,
+            item_outcomes=item_outcomes or [],
+        )
+        if REMOTE_API_URL:
+            res = _proxy_request("POST", f"/api/v1/lessons/{lesson_id}/complete", body=payload.model_dump())
+        else:
+            res = complete_ai_lesson(lesson_id, payload)
+            if not res:
+                return json.dumps({"error": f"Lesson {lesson_id} not found"}, ensure_ascii=False)
+        return json.dumps(res, ensure_ascii=False)
+
+    @mcp.tool()
+    def tool_list_lessons(limit: int = 15) -> str:
+        """查看历史及进行中的 AI 领学课程清单（含每课等级、主题、学习状态与总结）。"""
+        if REMOTE_API_URL:
+            res = _proxy_request("GET", "/api/v1/lessons", params={"limit": limit})
+        else:
+            res = list_lessons(limit=limit)
+        return json.dumps(res, ensure_ascii=False)
+
+    @mcp.tool()
     def tool_get_learning_dashboard() -> str:
         """获取日语学习全景统计：N5-N1 各级别掌握进度、今日到期复习数、薄弱项 Top 12、近期考卷与毕业规则。"""
         if REMOTE_API_URL:
@@ -293,6 +385,18 @@ def build_mcp_server() -> Any:
             "固定短语、近义词语感辨析以及我的疑问点；先用 `tool_lookup_knowledge` 检查已有掌握状态，"
             "再调用 `tool_ingest_study_notes` 结构化写入系统并反馈入库回执：\n\n"
             f"{text}"
+        )
+
+    @mcp.prompt()
+    def prompt_ai_lesson(jlpt_level: str = "auto", vocab_count: int = 6, grammar_count: int = 2, topic: str = "") -> str:
+        """开启一节 AI 私教领学课，主动从 N5–N1 未学基座学新词与新语法。"""
+        topic_hint = f"，主题倾向「{topic}」" if topic else ""
+        return (
+            f"请调用 `tool_start_ai_lesson(jlpt_level='{jlpt_level}', vocab_count={vocab_count}, grammar_count={grammar_count}, topic='{topic}')` "
+            f"为我开启今天的日语领学新课{topic_hint}：\n"
+            "1. 先按「语法对比精讲 → 动词(自他/活用/搭配) → 高频词(读音/声调/例句)」分块带我学；\n"
+            "2. 再把本课新知识与旧词编成一段地道日语情景对话带我读；\n"
+            "3. 出 2~3 道轻量的随堂小练习确认消化，完成后调用 `tool_complete_ai_lesson` 把掌握结果写回系统，自动安排次日 FSRS 巩固。"
         )
 
     @mcp.prompt()

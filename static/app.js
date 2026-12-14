@@ -281,6 +281,36 @@ async function loadDashboard() {
         .join("");
     }
 
+    // Recent AI lessons
+    const lesEl = document.getElementById("recentLessonsList");
+    if (lesEl) {
+      const lessons = data.recent_lessons || [];
+      if (!lessons.length) {
+        lesEl.innerHTML = `<div class="muted" style="font-size:13px">暂无课程记录：直接对 Gemini / Claude 说「今天带我学一节 N3/N2 新课」即可开课！</div>`;
+      } else {
+        lesEl.innerHTML = lessons
+          .slice(0, 5)
+          .map(
+            (ls) => `
+            <div class="list-row clickable" onclick="openLessonDetail(${ls.id})">
+              <div>
+                <strong>${esc(ls.title)}</strong>
+                <div class="muted">来源：${esc(ls.source_ai)} · ${ls.item_count} 个新知识点 · ${esc((ls.created_at || "").slice(0, 10))}</div>
+              </div>
+              <div>
+                ${
+                  ls.status === "completed"
+                    ? `<span class="badge b-mastered">已结课</span>`
+                    : `<span class="badge b-learning">学习中</span>`
+                }
+              </div>
+            </div>
+          `
+          )
+          .join("");
+      }
+    }
+
     // Recently graduated
     const gradEl = document.getElementById("recentGraduatedList");
     gradEl.innerHTML = data.recently_graduated.length
@@ -304,8 +334,63 @@ window.jumpToLevel = function (lvl) {
 };
 
 window.jumpToItem = async function (id) {
+  document.getElementById("lessonModal")?.classList.add("hidden");
   switchView("knowledge");
   await selectKnowledgeItem(id);
+};
+
+window.openLessonDetail = async function (lessonId) {
+  const modal = document.getElementById("lessonModal");
+  const titleEl = document.getElementById("lessonModalTitle");
+  const bodyEl = document.getElementById("lessonModalBody");
+  if (!modal || !bodyEl) return;
+  try {
+    const ls = await apiFetch(`/api/v1/lessons/${lessonId}`);
+    titleEl.textContent = ls.title || `Lesson #${lessonId}`;
+    const outcomeMap = {};
+    (ls.outcomes || []).forEach((o) => {
+      outcomeMap[o.item_id] = o.outcome;
+    });
+    const outcomeLabel = {
+      learned: "已学（入巩固）",
+      struggled: "吃力（优先复测）",
+      already_known: "原本熟悉",
+      already_mastered: "直接毕业",
+      skip: "跳过",
+    };
+    bodyEl.innerHTML = `
+      <div class="muted" style="font-size:13px">
+        等级：${levelBadge(ls.jlpt_level)} · 状态：${ls.status === "completed" ? `<span class="badge b-mastered">已结课</span>` : `<span class="badge b-learning">学习中</span>`} · 来源：${esc(ls.source_ai)}
+      </div>
+      ${ls.summary ? `<div class="info-box"><strong>课程总结：</strong><div style="margin-top:4px;white-space:pre-wrap">${esc(ls.summary)}</div></div>` : ""}
+      ${ls.dialogue_ja ? `<div class="info-box"><strong>情景短文 / 对话：</strong><div class="jp" style="margin-top:6px;white-space:pre-wrap;line-height:1.8">${esc(ls.dialogue_ja)}</div></div>` : ""}
+      <div>
+        <strong>本课新知识点（${(ls.items || []).length} 条，点击查看详情）：</strong>
+        <div class="stack-list" style="margin-top:8px">
+          ${(ls.items || [])
+            .map(
+              (it) => `
+              <div class="list-row clickable" onclick="jumpToItem(${it.id})">
+                <div>
+                  <strong class="jp">${esc(it.term)}</strong>
+                  ${it.reading && it.reading !== it.term ? `<span class="muted">（${esc(it.reading)}）</span>` : ""}
+                  <span class="muted">· ${esc(it.meaning_zh || "")}</span>
+                </div>
+                <div>
+                  ${outcomeMap[it.id] ? `<span class="badge b-reviewing">${esc(outcomeLabel[outcomeMap[it.id]] || outcomeMap[it.id])}</span>` : ""}
+                  ${statusBadge(it.status)}
+                </div>
+              </div>
+            `
+            )
+            .join("")}
+        </div>
+      </div>
+    `;
+    modal.classList.remove("hidden");
+  } catch (err) {
+    showToast(`加载课程详情失败：${err.message}`);
+  }
 };
 
 window.quickRateItem = async function (id, rating) {
@@ -1208,15 +1293,19 @@ async function loadIntegrations() {
         <h2>常用 AI 协同黄金指令（复制到 Codex / Claude / Gemini 直接用）</h2>
         <div class="stack-list" style="margin-top:10px">
           <div>
-            <strong>1. 遇到日语截图/句子 → 自动拆解并入库：</strong>
+            <strong>1. AI 私教领学新课（主动从 N5–N1 学新词 + 新语法）：</strong>
+            <div class="code-block" id="pLesson">${esc(d.ai_lesson_prompt || "")}<button class="btn btn-sm btn-secondary copy-btn" onclick="copyById('pLesson')">复制</button></div>
+          </div>
+          <div>
+            <strong>2. 遇到日语截图/句子 → 自动拆解并入库：</strong>
             <div class="code-block" id="pCap">${esc(d.ai_capture_prompt)}<button class="btn btn-sm btn-secondary copy-btn" onclick="copyById('pCap')">复制</button></div>
           </div>
           <div>
-            <strong>2. 每日让 AI 依据 FSRS 记忆库出考卷：</strong>
+            <strong>3. 每日让 AI 依据 FSRS 记忆库出考卷：</strong>
             <div class="code-block" id="pExam">${esc(d.ai_exam_prompt)}<button class="btn btn-sm btn-secondary copy-btn" onclick="copyById('pExam')">复制</button></div>
           </div>
           <div>
-            <strong>3. Web 交卷后请 AI 精批主观题并更新熟练度：</strong>
+            <strong>4. Web 交卷后请 AI 精批主观题并更新熟练度：</strong>
             <div class="code-block" id="pGrade">${esc(d.ai_grade_web_prompt)}<button class="btn btn-sm btn-secondary copy-btn" onclick="copyById('pGrade')">复制</button></div>
           </div>
         </div>
@@ -1288,6 +1377,14 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("btnQuickAutoExam").addEventListener("click", () => generateAutoExam(true));
   document.getElementById("btnQuickAddModal").addEventListener("click", openAddModal);
   document.getElementById("btnAddItemTop").addEventListener("click", openAddModal);
+  document.getElementById("btnCloseLessonModal")?.addEventListener("click", () => {
+    document.getElementById("lessonModal")?.classList.add("hidden");
+  });
+  document.getElementById("btnCopyAiLessonPrompt")?.addEventListener("click", () => {
+    copyText(
+      "请调用 nihongo-hub 的 tool_start_ai_lesson 为我开启今天的日语领学新课（默认自动选级别，6个高频新词+2个同主题新语法）：先分块精讲，再结合旧词编成一段日语情景对话带我读，出 2-3 道轻量的随堂小练习，学完后调用 tool_complete_ai_lesson 把掌握情况写回系统。"
+    );
+  });
   document.getElementById("btnSaveSettings").addEventListener("click", async () => {
     try {
       await apiFetch("/api/v1/settings", {

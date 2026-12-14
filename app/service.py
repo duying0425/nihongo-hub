@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +16,9 @@ from app.models import (
     IngestRequest,
     KnowledgeItemInput,
     KnowledgeUpdateRequest,
+    LessonCompleteRequest,
+    LessonItemOutcome,
+    LessonPlanRequest,
     MasterySettingsUpdate,
     QuickReviewRequest,
     StatusUpdateRequest,
@@ -1996,10 +1999,30 @@ def get_learning_dashboard(db_path: Path | None = None) -> dict[str, Any]:
 
         captures_count = conn.execute("SELECT COUNT(*) FROM captures").fetchone()[0]
 
+        recent_lessons = conn.execute(
+            """
+            SELECT id, title, jlpt_level, focus, topic, source_ai, status,
+                   item_ids_json, summary, created_at, completed_at
+            FROM lessons
+            ORDER BY created_at DESC, id DESC
+            LIMIT 8
+            """
+        ).fetchall()
+        lessons_completed = conn.execute(
+            "SELECT COUNT(*) FROM lessons WHERE status = 'completed'"
+        ).fetchone()[0]
+
     mistake_summary = list_mistakes(resolved="all", limit=1, db_path=db_path)
 
     active_total = total_items - status_counts.get("unseen", 0)
     mastered_total = status_counts.get("mastered", 0)
+
+    serialized_lessons = []
+    for lr in recent_lessons:
+        ld = dict(lr)
+        ld["item_ids"] = json.loads(ld.pop("item_ids_json", "[]") or "[]")
+        ld["item_count"] = len(ld["item_ids"])
+        serialized_lessons.append(ld)
 
     return {
         "totals": {
@@ -2013,6 +2036,7 @@ def get_learning_dashboard(db_path: Path | None = None) -> dict[str, Any]:
             "pending_exams": pending_exams,
             "captures_total": captures_count,
             "unresolved_mistakes": mistake_summary["unresolved_count"],
+            "lessons_completed": lessons_completed,
         },
         "status_counts": status_counts,
         "level_breakdown": level_breakdown,
@@ -2020,5 +2044,550 @@ def get_learning_dashboard(db_path: Path | None = None) -> dict[str, Any]:
         "weak_items": [serialize_item(r) for r in weak_rows],
         "recently_graduated": [serialize_item(r) for r in recent_grad],
         "recent_exams": [dict(r) for r in recent_exams],
+        "recent_lessons": serialized_lessons,
         "mastery_settings": cfg,
     }
+
+
+def _freq_rank(item: dict[str, Any]) -> int:
+    extra = item.get("extra") or {}
+    tier = str(extra.get("frequency_tier") or "")
+    tags_str = " ".join(str(t) for t in (item.get("tags") or []))
+    text = f"{tier} {tags_str}"
+    if "高频" in text:
+        return 0
+    if "中频" in text:
+        return 1
+    if "低频" in text:
+        return 2
+    return 3
+
+
+def _grammar_theme(item: dict[str, Any]) -> str:
+    extra = item.get("extra") or {}
+    gt = str(extra.get("grammar_type") or "").strip()
+    if gt:
+        return gt
+    for t in (item.get("tags") or []):
+        ts = str(t).strip()
+        if ts and ts not in ("N5", "N4", "N3", "N2", "N1", "CUSTOM", "JLPT", "语法"):
+            return ts
+    return "核心句型"
+
+
+def _matches_topic(item: dict[str, Any], topic_q: str) -> bool:
+    if not topic_q:
+        return False
+    q = topic_q.lower()
+    extra_s = json.dumps(item.get("extra") or {}, ensure_ascii=False).lower()
+    tags_s = " ".join(str(t) for t in (item.get("tags") or [])).lower()
+    hay = " ".join(
+        [
+            str(item.get("term") or "").lower(),
+            str(item.get("reading") or "").lower(),
+            str(item.get("meaning_zh") or "").lower(),
+            str(item.get("explanation") or "").lower(),
+            tags_s,
+            extra_s,
+        ]
+    )
+    return q in hay
+
+
+def plan_ai_lesson(
+    payload: LessonPlanRequest,
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    """
+    Build a structured AI-guided new lesson from unseen JLPT N5-N1 knowledge items:
+    - Prioritizes high-frequency unseen vocab & verbs (高频 > 中频 > 低频)
+    - Groups unseen grammar by thematic grammar_type for side-by-side nuance contrast
+    - Optionally attaches 2-3 existing active items as a spiral review bridge for contextual dialogues
+    """
+    jlpt_levels_order = ["N5", "N4", "N3", "N2", "N1"]
+    req_level = (payload.jlpt_level or "auto").strip().upper()
+    topic_q = normalize_text(payload.topic or "")
+
+    with db_session(db_path) as conn:
+        # Build N5-N1 roadmap
+        rm_rows = conn.execute(
+            """
+            SELECT jlpt_level,
+                   COUNT(*) AS total,
+                   SUM(CASE WHEN status = 'unseen' THEN 1 ELSE 0 END) AS unseen,
+                   SUM(CASE WHEN status != 'unseen' THEN 1 ELSE 0 END) AS active,
+                   SUM(CASE WHEN status = 'mastered' THEN 1 ELSE 0 END) AS mastered
+            FROM knowledge_items
+            WHERE jlpt_level IN ('N5','N4','N3','N2','N1')
+            GROUP BY jlpt_level
+            """
+        ).fetchall()
+        rm_map = {r["jlpt_level"]: dict(r) for r in rm_rows}
+        roadmap = [
+            rm_map.get(lvl, {"jlpt_level": lvl, "total": 0, "unseen": 0, "active": 0, "mastered": 0})
+            for lvl in jlpt_levels_order
+        ]
+
+        # Auto-pick target level: choose the level with highest active engagement that still has unseen items
+        if req_level not in jlpt_levels_order:
+            candidates_lv = [r for r in roadmap if r["unseen"] > 0]
+            if candidates_lv:
+                chosen = max(candidates_lv, key=lambda r: (r["active"], -jlpt_levels_order.index(r["jlpt_level"])))
+                target_level = chosen["jlpt_level"]
+            else:
+                target_level = "N3"
+        else:
+            target_level = req_level
+
+        # Avoid repeating items already sitting in recent unfinished lessons
+        ip_rows = conn.execute(
+            "SELECT id, title, jlpt_level, item_ids_json, created_at FROM lessons WHERE status = 'in_progress' ORDER BY id DESC LIMIT 5"
+        ).fetchall()
+        in_progress_ids: set[int] = set()
+        pending_lessons = []
+        for ir in ip_rows:
+            ids_i = [int(x) for x in json.loads(ir["item_ids_json"] or "[]")]
+            in_progress_ids.update(ids_i)
+            pending_lessons.append(
+                {
+                    "id": ir["id"],
+                    "title": ir["title"],
+                    "jlpt_level": ir["jlpt_level"],
+                    "item_count": len(ids_i),
+                    "created_at": ir["created_at"],
+                }
+            )
+
+        # 1. Fetch unseen grammar for target_level
+        g_rows = conn.execute(
+            """
+            SELECT * FROM knowledge_items
+            WHERE status = 'unseen' AND jlpt_level = ? AND item_type = 'grammar'
+            ORDER BY id ASC
+            """,
+            (target_level,),
+        ).fetchall()
+        all_unseen_grammar = [serialize_item(r) for r in g_rows]
+
+        # Compute remaining grammar themes menu for syllabus navigation
+        theme_buckets: dict[str, list[dict[str, Any]]] = {}
+        for g in all_unseen_grammar:
+            th = _grammar_theme(g)
+            theme_buckets.setdefault(th, []).append(g)
+
+        available_grammar_themes = [
+            {"theme": th, "remaining": len(items)}
+            for th, items in theme_buckets.items()
+        ][:15]
+
+        # Select grammar items (exclude in_progress first, fallback if needed)
+        selected_grammar: list[dict[str, Any]] = []
+        chosen_theme = ""
+        if payload.grammar_count > 0 and all_unseen_grammar:
+            fresh_g = [g for g in all_unseen_grammar if g["id"] not in in_progress_ids] or all_unseen_grammar
+            if topic_q:
+                matched_g = [g for g in fresh_g if _matches_topic(g, topic_q)]
+                selected_grammar.extend(matched_g[: payload.grammar_count])
+                if selected_grammar:
+                    chosen_theme = _grammar_theme(selected_grammar[0])
+            if len(selected_grammar) < payload.grammar_count:
+                taken_ids = {x["id"] for x in selected_grammar}
+                # Group fresh grammar by theme preserving textbook id order
+                fresh_buckets: list[tuple[str, list[dict[str, Any]]]] = []
+                bmap: dict[str, list[dict[str, Any]]] = {}
+                for g in fresh_g:
+                    if g["id"] in taken_ids:
+                        continue
+                    th = _grammar_theme(g)
+                    if th not in bmap:
+                        bmap[th] = []
+                        fresh_buckets.append((th, bmap[th]))
+                    bmap[th].append(g)
+                for th, items in fresh_buckets:
+                    if not chosen_theme:
+                        chosen_theme = th
+                    for g in items:
+                        if len(selected_grammar) >= payload.grammar_count:
+                            break
+                        selected_grammar.append(g)
+                    if len(selected_grammar) >= payload.grammar_count:
+                        break
+
+        # 2. Fetch unseen vocab & verbs for target_level, ranked by frequency_tier (高频 > 中频 > 低频)
+        vv_rows = conn.execute(
+            """
+            SELECT * FROM knowledge_items
+            WHERE status = 'unseen' AND jlpt_level = ? AND item_type IN ('vocab', 'verb')
+            ORDER BY id ASC
+            """,
+            (target_level,),
+        ).fetchall()
+        all_unseen_vv = [serialize_item(r) for r in vv_rows]
+        fresh_vv = [x for x in all_unseen_vv if x["id"] not in in_progress_ids] or all_unseen_vv
+
+        def _vv_sort_key(x: dict[str, Any]) -> tuple[int, int, int, int]:
+            topic_miss = 0 if (topic_q and _matches_topic(x, topic_q)) else 1
+            fr = _freq_rank(x)
+            no_expl = 0 if (x.get("explanation") or "").strip() else 1
+            return (topic_miss, fr, no_expl, int(x["id"]))
+
+        unseen_verbs = sorted([x for x in fresh_vv if x["item_type"] == "verb"], key=_vv_sort_key)
+        unseen_vocabs = sorted([x for x in fresh_vv if x["item_type"] == "vocab"], key=_vv_sort_key)
+
+        selected_vv: list[dict[str, Any]] = []
+        v_need = int(payload.vocab_count)
+        if v_need > 0:
+            if payload.focus == "verb_focus":
+                picked_verbs = unseen_verbs[:v_need]
+                selected_vv = list(picked_verbs)
+            elif payload.focus == "vocab_focus":
+                picked_vocabs = unseen_vocabs[:v_need]
+                selected_vv = list(picked_vocabs)
+            else:
+                # Balanced mix (~40% verb / ~60% vocab), while never letting 低频 jump ahead of 高频/中频
+                verb_target = max(1, round(v_need * 0.4)) if v_need >= 2 else 0
+                vocab_target = max(0, v_need - verb_target)
+                hi_mid_verbs = [x for x in unseen_verbs if _freq_rank(x) <= 1]
+                hi_mid_vocabs = [x for x in unseen_vocabs if _freq_rank(x) <= 1]
+                selected_vv = hi_mid_verbs[:verb_target] + hi_mid_vocabs[:vocab_target]
+
+            # Backfill any remaining slots strictly by overall priority (topic -> 高频 -> 中频 -> 低频)
+            if len(selected_vv) < v_need:
+                picked_ids = {x["id"] for x in selected_vv}
+                for cand in sorted(fresh_vv, key=_vv_sort_key):
+                    if cand["id"] not in picked_ids:
+                        selected_vv.append(cand)
+                        picked_ids.add(cand["id"])
+                    if len(selected_vv) >= v_need:
+                        break
+
+        new_items = selected_grammar + selected_vv
+        new_item_ids = [int(x["id"]) for x in new_items]
+
+        # 3. Spiral review bridge: 2-3 existing active items from same level (or any active) to weave into dialogue
+        bridge_items: list[dict[str, Any]] = []
+        if payload.include_review_bridge:
+            now_iso = utc_now_iso()
+            b_rows = conn.execute(
+                """
+                SELECT * FROM knowledge_items
+                WHERE status IN ('learning', 'reviewing', 'inbox')
+                  AND item_type IN ('vocab', 'verb', 'grammar', 'expression')
+                ORDER BY
+                    CASE WHEN jlpt_level = ? THEN 0 ELSE 1 END,
+                    CASE WHEN next_review_at IS NULL OR next_review_at <= ? THEN 0 ELSE 1 END,
+                    lapse_count DESC, wrong_count DESC, proficiency_score ASC
+                LIMIT 3
+                """,
+                (target_level, now_iso),
+            ).fetchall()
+            bridge_items = [serialize_item(r) for r in b_rows]
+
+        bridge_ids = [int(x["id"]) for x in bridge_items]
+
+        # Build lesson title & persist lesson record
+        lesson_no = int(conn.execute("SELECT COUNT(*) FROM lessons").fetchone()[0]) + 1
+        theme_label = topic_q or chosen_theme or ("动词专项" if payload.focus == "verb_focus" else "高频精讲")
+        title = f"Lesson #{lesson_no} · {target_level} {theme_label}"
+        now_iso = utc_now_iso()
+
+        cur = conn.execute(
+            """
+            INSERT INTO lessons (
+                title, jlpt_level, focus, topic, source_ai, status,
+                item_ids_json, bridge_item_ids_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, 'in_progress', ?, ?, ?)
+            """,
+            (
+                title,
+                target_level,
+                payload.focus,
+                theme_label,
+                normalize_text(payload.source_ai) or "external_ai",
+                json.dumps(new_item_ids),
+                json.dumps(bridge_ids),
+                now_iso,
+            ),
+        )
+        lesson_id = int(cur.lastrowid)
+
+    return {
+        "lesson_id": lesson_id,
+        "title": title,
+        "jlpt_level": target_level,
+        "focus": payload.focus,
+        "topic": theme_label,
+        "status": "in_progress",
+        "new_items_count": len(new_items),
+        "new_items": new_items,
+        "bridge_review_items": bridge_items,
+        "available_grammar_themes": available_grammar_themes,
+        "level_roadmap": roadmap,
+        "pending_in_progress_lessons": pending_lessons,
+        "teaching_guide": (
+            "建议按 4 步开展本节 AI 私教领学："
+            "① 先展示本课目标清单，按「语法对比精讲 → 动词(自他/五段一段/搭配) → 高频词汇(读音/声调/例句)」分块讲解，并询问哪些用户已经熟悉；"
+            "② 把本课新词新语法与 bridge_review_items 里的旧词自然串成一段地道日语情景短文或职场/生活对话（附中文翻译）；"
+            "③ 出 2~3 道轻量的随堂口头造句/选词互动小练，确认用户真正消化；"
+            "④ 学完后调用 tool_complete_ai_lesson(lesson_id=...) 逐项回写掌握结果（learned / struggled / already_known / already_mastered / skip）并保存情景短文，让新学知识点自动进入次日 FSRS 巩固队列。"
+        ),
+    }
+
+
+def complete_ai_lesson(
+    lesson_id: int,
+    payload: LessonCompleteRequest,
+    db_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """Complete an AI-guided lesson and activate/schedule learned items into FSRS review queue."""
+    now_dt = datetime.now(timezone.utc)
+    now_iso = now_dt.replace(microsecond=0).isoformat()
+    cfg = get_mastery_settings(db_path)
+
+    with db_session(db_path) as conn:
+        lrow = conn.execute("SELECT * FROM lessons WHERE id = ?", (lesson_id,)).fetchone()
+        if not lrow:
+            return None
+        lesson_item_ids: list[int] = [int(x) for x in json.loads(lrow["item_ids_json"] or "[]")]
+
+        outcomes_in: list[LessonItemOutcome] = list(payload.item_outcomes or [])
+        if not outcomes_in:
+            outcomes_in = [LessonItemOutcome(item_id=iid, outcome="learned") for iid in lesson_item_ids]
+
+        receipt: dict[str, list[dict[str, Any]]] = {
+            "entered_learning": [],
+            "flagged_struggled": [],
+            "marked_familiar": [],
+            "marked_mastered": [],
+            "skipped": [],
+        }
+        recorded_outcomes: list[dict[str, Any]] = []
+
+        for oc in outcomes_in:
+            irow = conn.execute("SELECT * FROM knowledge_items WHERE id = ?", (oc.item_id,)).fetchone()
+            if not irow:
+                continue
+            item = dict(irow)
+            label = f"{item['term']}（{item['reading']}）" if item["reading"] and item["reading"] != item["term"] else item["term"]
+
+            # Merge optional note & extra examples produced during teaching
+            new_note = item["personal_note"]
+            if oc.personal_note.strip():
+                new_note = f"{new_note}\n{oc.personal_note.strip()}".strip() if new_note else oc.personal_note.strip()
+            new_examples_json = (
+                _merge_examples(item["examples_json"], oc.extra_examples)
+                if oc.extra_examples
+                else item["examples_json"]
+            )
+
+            if oc.outcome == "skip":
+                receipt["skipped"].append({"item_id": oc.item_id, "label": label})
+                recorded_outcomes.append({"item_id": oc.item_id, "outcome": "skip"})
+                continue
+
+            if oc.outcome == "already_mastered":
+                prev_status = item["status"]
+                prev_stab = float(item["fsrs_stability"] or 0.0)
+                prev_prof = float(item["proficiency_score"] or 0.0)
+                new_stab = max(30.0, prev_stab)
+                new_prof = max(92.0, prev_prof)
+                next_rev = (now_dt + timedelta(days=30)).replace(microsecond=0).isoformat()
+                mastered_at = item["mastered_at"] or now_iso
+                conn.execute(
+                    """
+                    UPDATE knowledge_items SET
+                        status = 'mastered', proficiency_score = ?, fsrs_stability = ?,
+                        fsrs_state = 2, last_reviewed_at = ?, next_review_at = ?,
+                        mastered_at = ?, personal_note = ?, examples_json = ?,
+                        encounter_count = encounter_count + 1, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (new_prof, new_stab, now_iso, next_rev, mastered_at, new_note, new_examples_json, now_iso, oc.item_id),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO review_logs (
+                        item_id, source, rating, is_correct, recall_depth,
+                        prev_status, new_status, prev_stability, new_stability,
+                        prev_proficiency, new_proficiency, note, reviewed_at
+                    ) VALUES (?, 'lesson', 4, 1, 'production', ?, 'mastered', ?, ?, ?, ?, ?, ?)
+                    """,
+                    (oc.item_id, prev_status, prev_stab, new_stab, prev_prof, new_prof, f"Lesson #{lesson_id} 已滚瓜烂熟跳过", now_iso),
+                )
+                receipt["marked_mastered"].append({"item_id": oc.item_id, "label": label, "next_review_at": next_rev})
+                recorded_outcomes.append({"item_id": oc.item_id, "outcome": "already_mastered"})
+                continue
+
+            # learned / struggled / already_known -> run FSRS engine
+            if oc.outcome == "struggled":
+                rating = 1
+                depth = "recognition"
+            elif oc.outcome == "already_known":
+                rating = 4
+                depth = "production"
+            else:
+                rating = 3
+                depth = "recognition"
+
+            res = apply_review(item, rating=rating, recall_depth=depth, now=now_dt, settings=cfg)
+            final_status = res.new_status
+            final_next_review = res.next_review_at
+
+            if oc.outcome == "learned":
+                # Brand-new lesson items should surface in tomorrow's exam (~24h) for Ebbinghaus Day-1 consolidation
+                if item["status"] in ("unseen", "inbox"):
+                    final_status = "learning"
+                    final_next_review = (now_dt + timedelta(days=1)).replace(microsecond=0).isoformat()
+            elif oc.outcome == "already_known":
+                if final_status not in ("familiar", "mastered"):
+                    final_status = "familiar"
+                    final_next_review = (now_dt + timedelta(days=7)).replace(microsecond=0).isoformat()
+
+            conn.execute(
+                """
+                UPDATE knowledge_items SET
+                    status = ?, proficiency_score = ?, fsrs_stability = ?, fsrs_difficulty = ?,
+                    fsrs_state = ?, review_count = ?, correct_count = ?, wrong_count = ?,
+                    lapse_count = ?, streak = ?, active_recall_correct = ?,
+                    distinct_correct_days = ?, correct_dates_json = ?,
+                    last_reviewed_at = ?, next_review_at = ?, mastered_at = ?,
+                    personal_note = ?, examples_json = ?,
+                    encounter_count = encounter_count + 1, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    final_status,
+                    res.new_proficiency,
+                    res.new_stability,
+                    res.new_difficulty,
+                    res.new_fsrs_state,
+                    res.review_count,
+                    res.correct_count,
+                    res.wrong_count,
+                    res.lapse_count,
+                    res.streak,
+                    res.active_recall_correct,
+                    res.distinct_correct_days,
+                    json.dumps(res.correct_dates),
+                    now_iso,
+                    final_next_review,
+                    res.mastered_at,
+                    new_note,
+                    new_examples_json,
+                    now_iso,
+                    oc.item_id,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO review_logs (
+                    item_id, source, rating, is_correct, recall_depth,
+                    prev_status, new_status, prev_stability, new_stability,
+                    prev_proficiency, new_proficiency, note, reviewed_at
+                ) VALUES (?, 'lesson', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    oc.item_id,
+                    rating,
+                    1 if rating >= 2 else 0,
+                    depth,
+                    res.prev_status,
+                    final_status,
+                    res.prev_stability,
+                    res.new_stability,
+                    res.prev_proficiency,
+                    res.new_proficiency,
+                    f"Lesson #{lesson_id} ({oc.outcome})",
+                    now_iso,
+                ),
+            )
+
+            entry = {
+                "item_id": oc.item_id,
+                "label": label,
+                "from": res.prev_status,
+                "to": final_status,
+                "next_review_at": final_next_review,
+            }
+            if oc.outcome == "struggled":
+                receipt["flagged_struggled"].append(entry)
+            elif oc.outcome == "already_known":
+                receipt["marked_familiar"].append(entry)
+            else:
+                receipt["entered_learning"].append(entry)
+            recorded_outcomes.append({"item_id": oc.item_id, "outcome": oc.outcome, "status": final_status})
+
+        conn.execute(
+            """
+            UPDATE lessons SET
+                status = 'completed',
+                outcomes_json = ?,
+                summary = CASE WHEN ? != '' THEN ? ELSE summary END,
+                dialogue_ja = CASE WHEN ? != '' THEN ? ELSE dialogue_ja END,
+                source_ai = CASE WHEN ? != '' THEN ? ELSE source_ai END,
+                completed_at = ?
+            WHERE id = ?
+            """,
+            (
+                json.dumps(recorded_outcomes, ensure_ascii=False),
+                payload.summary.strip(),
+                payload.summary.strip(),
+                payload.dialogue_ja.strip(),
+                payload.dialogue_ja.strip(),
+                payload.source_ai.strip(),
+                payload.source_ai.strip(),
+                now_iso,
+                lesson_id,
+            ),
+        )
+
+    return {
+        "lesson_id": lesson_id,
+        "title": lrow["title"],
+        "jlpt_level": lrow["jlpt_level"],
+        "status": "completed",
+        "completed_at": now_iso,
+        "receipt": receipt,
+    }
+
+
+def list_lessons(limit: int = 20, db_path: Path | None = None) -> list[dict[str, Any]]:
+    with db_session(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM lessons ORDER BY created_at DESC, id DESC LIMIT ?",
+            (max(1, min(100, int(limit))),),
+        ).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["item_ids"] = json.loads(d.pop("item_ids_json", "[]") or "[]")
+        d["bridge_item_ids"] = json.loads(d.pop("bridge_item_ids_json", "[]") or "[]")
+        d["outcomes"] = json.loads(d.pop("outcomes_json", "[]") or "[]")
+        d["item_count"] = len(d["item_ids"])
+        out.append(d)
+    return out
+
+
+def get_lesson_detail(lesson_id: int, db_path: Path | None = None) -> dict[str, Any] | None:
+    with db_session(db_path) as conn:
+        row = conn.execute("SELECT * FROM lessons WHERE id = ?", (lesson_id,)).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        item_ids = [int(x) for x in json.loads(d.pop("item_ids_json", "[]") or "[]")]
+        bridge_ids = [int(x) for x in json.loads(d.pop("bridge_item_ids_json", "[]") or "[]")]
+        d["outcomes"] = json.loads(d.pop("outcomes_json", "[]") or "[]")
+        d["item_ids"] = item_ids
+        d["bridge_item_ids"] = bridge_ids
+
+        def _fetch_items(ids: list[int]) -> list[dict[str, Any]]:
+            if not ids:
+                return []
+            ph = ",".join(["?"] * len(ids))
+            rows = conn.execute(f"SELECT * FROM knowledge_items WHERE id IN ({ph})", ids).fetchall()
+            imap = {r["id"]: serialize_item(r) for r in rows}
+            return [imap[i] for i in ids if i in imap]
+
+        d["items"] = _fetch_items(item_ids)
+        d["bridge_items"] = _fetch_items(bridge_ids)
+    return d
