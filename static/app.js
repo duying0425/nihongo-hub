@@ -487,6 +487,50 @@ function renderItemDetail(it) {
         : ""
     }
 
+    ${
+      (it.linked_items && it.linked_items.length) || (it.referenced_by && it.referenced_by.length)
+        ? `<div class="detail-box">
+            <h4>双向关联知识与历史疑问</h4>
+            ${
+              it.linked_items && it.linked_items.length
+                ? `<div style="margin-bottom:8px">
+                    <div class="muted" style="margin-bottom:4px">本条关联的核心词条 / 语法：</div>
+                    <div class="chip-wrap">
+                      ${it.linked_items
+                        .map(
+                          (li) =>
+                            `<span class="chip jp" onclick="jumpToItem(${li.id})">${typeBadge(li.item_type)} ${esc(li.term)}${li.reading && li.reading !== li.term ? `(${esc(li.reading)})` : ""} · ${esc(STATUS_LABELS[li.status] || li.status)}</span>`
+                        )
+                        .join("")}
+                    </div>
+                  </div>`
+                : ""
+            }
+            ${
+              it.referenced_by && it.referenced_by.length
+                ? `<div>
+                    <div class="muted" style="margin-bottom:4px">关联到本词条的辨析卡 / 历史疑问：</div>
+                    <div class="stack-list" style="gap:6px">
+                      ${it.referenced_by
+                        .map(
+                          (rb) =>
+                            `<div class="list-row clickable" style="padding:8px 10px" onclick="jumpToItem(${rb.id})">
+                              <div style="min-width:0; flex:1">
+                                <div>${typeBadge(rb.item_type)} <strong class="jp">${esc(rb.term)}</strong></div>
+                                ${rb.meaning_zh ? `<div class="muted" style="margin-top:2px">${esc(rb.meaning_zh)}</div>` : ""}
+                              </div>
+                              ${statusBadge(rb.status)}
+                            </div>`
+                        )
+                        .join("")}
+                    </div>
+                  </div>`
+                : ""
+            }
+          </div>`
+        : ""
+    }
+
     <div class="detail-box">
       <h4>FSRS 熟练度与状态控制</h4>
       <div class="fsrs-grid">

@@ -227,7 +227,9 @@ def lookup_knowledge(
     where: list[str] = []
     params: list[Any] = []
 
-    if item_type and item_type != "all":
+    if item_type == "core":
+        where.append("item_type != 'question'")
+    elif item_type and item_type != "all":
         where.append("item_type = ?")
         params.append(item_type)
     if jlpt_level and jlpt_level != "all":
@@ -321,6 +323,63 @@ def get_knowledge_item(item_id: int, db_path: Path | None = None) -> dict[str, A
             (item_id,),
         ).fetchall()
         item["recent_reviews"] = [dict(l) for l in logs]
+
+        # Outgoing links (e.g., question card -> linked vocab/grammar/nuance items)
+        linked_ids = [int(i) for i in (item.get("extra") or {}).get("linked_item_ids") or [] if str(i).isdigit()]
+        linked_items: list[dict[str, Any]] = []
+        if linked_ids:
+            ph = ",".join(["?"] * len(linked_ids))
+            lrows = conn.execute(
+                f"SELECT id, term, reading, item_type, jlpt_level, status, meaning_zh FROM knowledge_items WHERE id IN ({ph})",
+                linked_ids,
+            ).fetchall()
+            linked_items = [dict(r) for r in lrows]
+        item["linked_items"] = linked_items
+
+        # Incoming backlinks: question cards linking this item_id, plus nuance cards comparing this term
+        ref_map: dict[int, dict[str, Any]] = {}
+        qrows = conn.execute(
+            """
+            SELECT id, term, reading, item_type, jlpt_level, status, meaning_zh, extra_json
+            FROM knowledge_items
+            WHERE id != ? AND item_type = 'question' AND extra_json LIKE ?
+            ORDER BY updated_at DESC LIMIT 20
+            """,
+            (item_id, f"%{item_id}%"),
+        ).fetchall()
+        for qr in qrows:
+            try:
+                ex = json.loads(qr["extra_json"] or "{}")
+            except Exception:
+                ex = {}
+            lids = [int(x) for x in (ex.get("linked_item_ids") or []) if str(x).isdigit()]
+            if item_id in lids:
+                ref_map[qr["id"]] = {
+                    "id": qr["id"],
+                    "term": qr["term"],
+                    "reading": qr["reading"],
+                    "item_type": qr["item_type"],
+                    "jlpt_level": qr["jlpt_level"],
+                    "status": qr["status"],
+                    "meaning_zh": qr["meaning_zh"],
+                }
+
+        term_clean = (item.get("term") or "").strip()
+        if item["item_type"] != "question" and len(term_clean) >= 2:
+            nrows = conn.execute(
+                """
+                SELECT id, term, reading, item_type, jlpt_level, status, meaning_zh
+                FROM knowledge_items
+                WHERE id != ? AND item_type = 'nuance' AND (term LIKE ? OR extra_json LIKE ?)
+                LIMIT 10
+                """,
+                (item_id, f"%{term_clean}%", f"%{term_clean}%"),
+            ).fetchall()
+            for nr in nrows:
+                if nr["id"] not in ref_map and nr["id"] not in linked_ids:
+                    ref_map[nr["id"]] = dict(nr)
+
+        item["referenced_by"] = list(ref_map.values())
         return item
 
 

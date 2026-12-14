@@ -164,6 +164,16 @@ def test_ingest_dedupe_reactivate_and_lapse(temp_db: Path):
     assert len(res1["receipt"]["created"]) == 2
     assert len(res1["receipt"]["questions_logged"]) == 1
 
+    # Verify core filter excludes question cards while bidirectional links connect verb <-> question
+    core_list = lookup_knowledge(item_type="core", active_only=True, db_path=temp_db)
+    assert all(x["item_type"] != "question" for x in core_list["items"])
+    qid = res1["receipt"]["questions_logged"][0]["id"]
+    vid = res1["receipt"]["created"][0]["id"]
+    q_detail = get_knowledge_item(qid, db_path=temp_db)
+    v_detail = get_knowledge_item(vid, db_path=temp_db)
+    assert any(x["id"] == vid for x in q_detail["linked_items"])
+    assert any(x["id"] == qid for x in v_detail["referenced_by"])
+
     # Re-ingest same verb with mark_confused=True -> should lapse from mastered!
     res2 = ingest_study_notes(
         IngestRequest(
