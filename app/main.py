@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -51,6 +52,9 @@ from app.service import (
 )
 
 
+logger = logging.getLogger("uvicorn.error")
+
+
 class APIKeyASGIMiddleware:
     """Pure ASGI auth middleware supporting static API key AND MCP OAuth 2.0 Bearer tokens."""
 
@@ -72,9 +76,21 @@ class APIKeyASGIMiddleware:
             qs = parse_qs(scope.get("query_string", b"").decode("latin1"))
             query_key = (qs.get("api_key", [""])[0] or "").strip()
 
-            authorized = (API_KEY in (header_key, bearer, query_key)) or (
-                bool(bearer) and verify_oauth_access_token(bearer, db_path=self.db_path)
-            )
+            is_static = API_KEY in (header_key, bearer, query_key)
+            is_oauth = (not is_static) and bool(bearer) and verify_oauth_access_token(bearer, db_path=self.db_path)
+            authorized = is_static or is_oauth
+            if path.startswith("/mcp"):
+                ua = raw_headers.get("user-agent", "-")[:80]
+                tok_hint = bearer[:12] if bearer.startswith("nhat_") else ("present" if bearer else "none")
+                logger.info(
+                    "[mcp-auth] %s %s auth=%s mode=%s bearer=%s ua=%r",
+                    scope.get("method", "?"),
+                    path,
+                    "ok" if authorized else "401",
+                    "static" if is_static else ("oauth" if is_oauth else "none"),
+                    tok_hint,
+                    ua,
+                )
             if not authorized:
                 # RFC 9728 WWW-Authenticate header so Gemini / Claude / ChatGPT auto-discover OAuth 2.0
                 if PUBLIC_URL and "localhost" not in PUBLIC_URL and "127.0.0.1" not in PUBLIC_URL:

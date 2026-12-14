@@ -5,11 +5,12 @@ import hashlib
 import hmac
 import html
 import json
+import logging
 import secrets
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qsl, unquote_plus, urlencode, urlparse, urlunparse
 
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
@@ -17,9 +18,19 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from app import config
 from app.db import db_session, utc_now_iso
 
+logger = logging.getLogger("uvicorn.error")
+
 ACCESS_TOKEN_TTL_SECONDS = 30 * 24 * 3600   # 30 days
 REFRESH_TOKEN_TTL_SECONDS = 180 * 24 * 3600  # 180 days
 AUTH_CODE_TTL_SECONDS = 300                  # 5 minutes
+
+NO_STORE_HEADERS = {"Cache-Control": "no-store", "Pragma": "no-cache"}
+
+
+def _req_meta(request: Request) -> str:
+    ip = request.headers.get("x-forwarded-for") or (request.client.host if request.client else "-")
+    ua = (request.headers.get("user-agent") or "-")[:80]
+    return f"ip={ip} ua={ua!r}"
 
 
 def _issuer_url(request: Request) -> str:
@@ -48,7 +59,7 @@ def _verify_pkce(verifier: str, challenge: str, method: str) -> bool:
     if m == "S256":
         digest = hashlib.sha256(verifier.encode("ascii")).digest()
         computed = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
-        return hmac.compare_digest(computed, challenge)
+        return hmac.compare_digest(computed, challenge.rstrip("="))
     if m == "PLAIN":
         return hmac.compare_digest(verifier, challenge)
     return False
@@ -189,6 +200,7 @@ def create_oauth_router(db_path: Path | None = None, api_key_getter: Any = None)
     @router.get("/.well-known/oauth-protected-resource/mcp")
     def protected_resource_metadata(request: Request) -> dict[str, Any]:
         issuer = _issuer_url(request)
+        logger.info("[oauth] GET %s issuer=%s %s", request.url.path, issuer, _req_meta(request))
         return {
             "resource": f"{issuer}/mcp",
             "authorization_servers": [issuer],
@@ -201,6 +213,7 @@ def create_oauth_router(db_path: Path | None = None, api_key_getter: Any = None)
     @router.get("/.well-known/openid-configuration")
     def authorization_server_metadata(request: Request) -> dict[str, Any]:
         issuer = _issuer_url(request)
+        logger.info("[oauth] GET %s issuer=%s %s", request.url.path, issuer, _req_meta(request))
         return {
             "issuer": issuer,
             "authorization_endpoint": f"{issuer}/oauth/authorize",
@@ -220,12 +233,15 @@ def create_oauth_router(db_path: Path | None = None, api_key_getter: Any = None)
         try:
             body = await request.json()
         except Exception:
-            return JSONResponse(status_code=400, content={"error": "invalid_client_metadata"})
+            logger.warning("[oauth] POST /oauth/register invalid JSON %s", _req_meta(request))
+            return JSONResponse(status_code=400, headers=NO_STORE_HEADERS, content={"error": "invalid_client_metadata"})
 
         redirect_uris = body.get("redirect_uris") or []
         if not isinstance(redirect_uris, list) or not redirect_uris:
+            logger.warning("[oauth] POST /oauth/register missing redirect_uris keys=%s", sorted(body.keys()) if isinstance(body, dict) else type(body).__name__)
             return JSONResponse(
                 status_code=400,
+                headers=NO_STORE_HEADERS,
                 content={"error": "invalid_redirect_uri", "error_description": "redirect_uris is required"},
             )
         for u in redirect_uris:
@@ -233,6 +249,7 @@ def create_oauth_router(db_path: Path | None = None, api_key_getter: Any = None)
             if parsed.scheme not in ("https", "http") or not parsed.netloc:
                 return JSONResponse(
                     status_code=400,
+                    headers=NO_STORE_HEADERS,
                     content={"error": "invalid_redirect_uri", "error_description": f"Invalid redirect_uri: {u}"},
                 )
 
@@ -240,6 +257,7 @@ def create_oauth_router(db_path: Path | None = None, api_key_getter: Any = None)
         grant_types = body.get("grant_types") or ["authorization_code", "refresh_token"]
         response_types = body.get("response_types") or ["code"]
         client_name = str(body.get("client_name") or "MCP Client").strip()[:120]
+        req_scope = str(body.get("scope") or "").strip()
 
         client_id = "nhc_" + secrets.token_hex(12)
         client_secret = "" if auth_method == "none" else ("nhs_" + secrets.token_hex(20))
@@ -275,10 +293,21 @@ def create_oauth_router(db_path: Path | None = None, api_key_getter: Any = None)
             "response_types": response_types,
             "token_endpoint_auth_method": auth_method,
         }
+        if req_scope:
+            resp_payload["scope"] = req_scope
         if client_secret:
             resp_payload["client_secret"] = client_secret
             resp_payload["client_secret_expires_at"] = 0
-        return JSONResponse(status_code=201, content=resp_payload)
+        logger.info(
+            "[oauth] POST /oauth/register OK client_id=%s name=%r auth_method=%s uris=%d keys=%s %s",
+            client_id,
+            client_name,
+            auth_method,
+            len(redirect_uris),
+            sorted(body.keys()),
+            _req_meta(request),
+        )
+        return JSONResponse(status_code=201, headers=NO_STORE_HEADERS, content=resp_payload)
 
     def _lookup_client(client_id: str) -> dict[str, Any] | None:
         with db_session(db_path) as conn:
@@ -301,13 +330,33 @@ def create_oauth_router(db_path: Path | None = None, api_key_getter: Any = None)
         scope = q.get("scope", "mcp:tools") or "mcp:tools"
         resource = q.get("resource", "")
 
+        logger.info(
+            "[oauth] GET /oauth/authorize client_id=%s redirect_uri=%s resp_type=%s scope=%r resource=%r state_len=%d pkce=%s/%d qkeys=%s %s",
+            client_id,
+            redirect_uri,
+            response_type,
+            scope,
+            resource,
+            len(state),
+            code_challenge_method,
+            len(code_challenge),
+            sorted(q.keys()),
+            _req_meta(request),
+        )
+
         client = _lookup_client(client_id)
         if not client:
-            return HTMLResponse("<h3>无效的 client_id，请重新发起 MCP OAuth 连接。</h3>", status_code=400)
+            logger.warning("[oauth] GET /oauth/authorize unknown client_id=%s", client_id)
+            return HTMLResponse("<h3>无效的 client_id，请重新发起 MCP OAuth 连接。</h3>", status_code=400, headers=NO_STORE_HEADERS)
         if not redirect_uri or redirect_uri not in client["redirect_uris"]:
-            return HTMLResponse("<h3>无效的 redirect_uri（未在客户端注册列表中）。</h3>", status_code=400)
+            logger.warning("[oauth] GET /oauth/authorize redirect_uri not registered: %s", redirect_uri)
+            return HTMLResponse("<h3>无效的 redirect_uri（未在客户端注册列表中）。</h3>", status_code=400, headers=NO_STORE_HEADERS)
         if response_type != "code":
-            return RedirectResponse(_append_query_params(redirect_uri, {"error": "unsupported_response_type", "state": state}), status_code=302)
+            return RedirectResponse(
+                _append_query_params(redirect_uri, {"error": "unsupported_response_type", "state": state}),
+                status_code=302,
+                headers=NO_STORE_HEADERS,
+            )
 
         page = _render_authorize_html(
             client_name=client["client_name"],
@@ -324,7 +373,7 @@ def create_oauth_router(db_path: Path | None = None, api_key_getter: Any = None)
             },
             requires_key=bool(_get_api_key()),
         )
-        return HTMLResponse(page)
+        return HTMLResponse(page, headers=NO_STORE_HEADERS)
 
     @router.post("/oauth/authorize")
     async def authorize_post(request: Request) -> Any:
@@ -341,16 +390,20 @@ def create_oauth_router(db_path: Path | None = None, api_key_getter: Any = None)
 
         client = _lookup_client(client_id)
         if not client or redirect_uri not in client["redirect_uris"]:
-            return HTMLResponse("<h3>无效的授权请求。</h3>", status_code=400)
+            logger.warning("[oauth] POST /oauth/authorize invalid client/redirect client_id=%s", client_id)
+            return HTMLResponse("<h3>无效的授权请求。</h3>", status_code=400, headers=NO_STORE_HEADERS)
 
         if decision != "approve":
+            logger.info("[oauth] POST /oauth/authorize denied client_id=%s", client_id)
             return RedirectResponse(
                 _append_query_params(redirect_uri, {"error": "access_denied", "state": state}),
                 status_code=302,
+                headers=NO_STORE_HEADERS,
             )
 
         expected_key = _get_api_key()
         if expected_key and not hmac.compare_digest(submitted_key, expected_key):
+            logger.warning("[oauth] POST /oauth/authorize wrong api_key client_id=%s", client_id)
             page = _render_authorize_html(
                 client_name=client["client_name"],
                 redirect_uri=redirect_uri,
@@ -367,7 +420,7 @@ def create_oauth_router(db_path: Path | None = None, api_key_getter: Any = None)
                 error_msg="密钥不正确，请核对 .env 中的 NIHONGO_API_KEY 后重试。",
                 requires_key=True,
             )
-            return HTMLResponse(page, status_code=401)
+            return HTMLResponse(page, status_code=401, headers=NO_STORE_HEADERS)
 
         code = "nhcode_" + secrets.token_urlsafe(24)
         now_dt = datetime.now(timezone.utc)
@@ -385,62 +438,131 @@ def create_oauth_router(db_path: Path | None = None, api_key_getter: Any = None)
                 (code, client_id, redirect_uri, code_challenge, code_challenge_method, scope, resource, exp_iso, now_iso),
             )
 
-        return RedirectResponse(
-            _append_query_params(redirect_uri, {"code": code, "state": state}),
-            status_code=302,
+        target_url = _append_query_params(redirect_uri, {"code": code, "state": state})
+        logger.info(
+            "[oauth] POST /oauth/authorize APPROVED client_id=%s code_prefix=%s state_len=%d redirect_host=%s %s",
+            client_id,
+            code[:12],
+            len(state),
+            urlparse(redirect_uri).netloc,
+            _req_meta(request),
         )
+        return RedirectResponse(target_url, status_code=302, headers=NO_STORE_HEADERS)
 
     @router.post("/oauth/token")
     async def token_exchange(request: Request) -> JSONResponse:
         ctype = (request.headers.get("content-type") or "").lower()
+        raw_body = await request.body()
+        params: dict[str, str] = {}
         if "application/json" in ctype:
             try:
-                params = await request.json()
+                parsed_json = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                if isinstance(parsed_json, dict):
+                    params = {str(k): str(v) for k, v in parsed_json.items() if v is not None}
+            except Exception:
+                params = {}
+        elif "multipart/form-data" in ctype:
+            try:
+                form = await request.form()
+                params = {k: str(v) for k, v in form.items()}
             except Exception:
                 params = {}
         else:
-            form = await request.form()
-            params = {k: str(v) for k, v in form.items()}
+            # Parse application/x-www-form-urlencoded (and tolerate missing/non-standard Content-Type)
+            if raw_body:
+                try:
+                    params = {k: v for k, v in parse_qsl(raw_body.decode("utf-8", errors="ignore"), keep_blank_values=True)}
+                except Exception:
+                    params = {}
+            if not params and raw_body:
+                try:
+                    parsed_json = json.loads(raw_body.decode("utf-8"))
+                    if isinstance(parsed_json, dict):
+                        params = {str(k): str(v) for k, v in parsed_json.items() if v is not None}
+                except Exception:
+                    pass
 
-        # Support HTTP Basic Auth for confidential clients
+        # Fallback: merge any parameters passed in query string without overwriting body params
+        for qk, qv in request.query_params.items():
+            if qk not in params:
+                params[qk] = qv
+
+        # Support HTTP Basic Auth for confidential clients (RFC 6749 §2.3.1 URL-decoding)
         client_id = str(params.get("client_id") or "").strip()
         client_secret = str(params.get("client_secret") or "").strip()
         auth_header = request.headers.get("authorization") or ""
-        if auth_header.lower().startswith("basic "):
+        has_basic_auth = auth_header.lower().startswith("basic ")
+        if has_basic_auth:
             try:
                 decoded = base64.b64decode(auth_header[6:].strip()).decode("utf-8")
                 if ":" in decoded:
                     b_id, b_sec = decoded.split(":", 1)
-                    client_id = client_id or b_id
-                    client_secret = client_secret or b_sec
-            except Exception:
-                pass
+                    client_id = client_id or unquote_plus(b_id).strip()
+                    client_secret = client_secret or unquote_plus(b_sec).strip()
+            except Exception as exc:
+                logger.warning("[oauth] POST /oauth/token Basic Auth decode failed: %s", exc)
 
         grant_type = str(params.get("grant_type") or "").strip()
+        code_raw = str(params.get("code") or "").strip()
+        logger.info(
+            "[oauth] POST /oauth/token ctype=%r body_len=%d keys=%s qkeys=%s grant_type=%r client_id=%s has_secret=%s has_basic=%s code_prefix=%s has_verifier=%s redirect_uri=%r %s",
+            ctype,
+            len(raw_body),
+            sorted(params.keys()),
+            sorted(request.query_params.keys()),
+            grant_type,
+            client_id,
+            bool(client_secret),
+            has_basic_auth,
+            code_raw[:12] if code_raw else "",
+            bool(params.get("code_verifier")),
+            params.get("redirect_uri", ""),
+            _req_meta(request),
+        )
+
         now_dt = datetime.now(timezone.utc)
         now_iso = now_dt.replace(microsecond=0).isoformat()
 
         if grant_type == "authorization_code":
-            code = str(params.get("code") or "").strip()
+            code = code_raw
             redirect_uri = str(params.get("redirect_uri") or "").strip()
             code_verifier = str(params.get("code_verifier") or "").strip()
 
             with db_session(db_path) as conn:
                 crow = conn.execute("SELECT * FROM oauth_codes WHERE code = ?", (code,)).fetchone()
                 if not crow or crow["used"] or str(crow["expires_at"]) <= now_iso:
-                    return JSONResponse(status_code=400, content={"error": "invalid_grant", "error_description": "Invalid or expired code"})
+                    reason = "not_found" if not crow else ("already_used" if crow["used"] else f"expired({crow['expires_at']} <= {now_iso})")
+                    logger.warning("[oauth] POST /oauth/token 400 invalid_grant reason=%s code_prefix=%s", reason, code[:12])
+                    return JSONResponse(status_code=400, headers=NO_STORE_HEADERS, content={"error": "invalid_grant", "error_description": "Invalid or expired code"})
                 if client_id and crow["client_id"] != client_id:
-                    return JSONResponse(status_code=400, content={"error": "invalid_grant", "error_description": "client_id mismatch"})
+                    logger.warning("[oauth] POST /oauth/token 400 client_id mismatch req=%s expected=%s", client_id, crow["client_id"])
+                    return JSONResponse(status_code=400, headers=NO_STORE_HEADERS, content={"error": "invalid_grant", "error_description": "client_id mismatch"})
                 effective_cid = crow["client_id"]
                 if redirect_uri and crow["redirect_uri"] != redirect_uri:
-                    return JSONResponse(status_code=400, content={"error": "invalid_grant", "error_description": "redirect_uri mismatch"})
+                    logger.warning("[oauth] POST /oauth/token 400 redirect_uri mismatch req=%r expected=%r", redirect_uri, crow["redirect_uri"])
+                    return JSONResponse(status_code=400, headers=NO_STORE_HEADERS, content={"error": "invalid_grant", "error_description": "redirect_uri mismatch"})
 
                 cl_row = conn.execute("SELECT * FROM oauth_clients WHERE client_id = ?", (effective_cid,)).fetchone()
                 if cl_row and cl_row["client_secret"] and not hmac.compare_digest(client_secret, cl_row["client_secret"]):
-                    return JSONResponse(status_code=401, content={"error": "invalid_client"})
+                    logger.warning(
+                        "[oauth] POST /oauth/token 401 invalid_client client_id=%s auth_method=%s secret_len_req=%d secret_len_expected=%d has_basic=%s",
+                        effective_cid,
+                        cl_row["token_endpoint_auth_method"],
+                        len(client_secret),
+                        len(cl_row["client_secret"]),
+                        has_basic_auth,
+                    )
+                    return JSONResponse(status_code=401, headers=NO_STORE_HEADERS, content={"error": "invalid_client"})
 
                 if not _verify_pkce(code_verifier, crow["code_challenge"], crow["code_challenge_method"]):
-                    return JSONResponse(status_code=400, content={"error": "invalid_grant", "error_description": "PKCE verification failed"})
+                    logger.warning(
+                        "[oauth] POST /oauth/token 400 PKCE failed client_id=%s method=%s verifier_len=%d challenge_len=%d",
+                        effective_cid,
+                        crow["code_challenge_method"],
+                        len(code_verifier),
+                        len(crow["code_challenge"] or ""),
+                    )
+                    return JSONResponse(status_code=400, headers=NO_STORE_HEADERS, content={"error": "invalid_grant", "error_description": "PKCE verification failed"})
 
                 conn.execute("UPDATE oauth_codes SET used = 1 WHERE code = ?", (code,))
 
@@ -459,9 +581,10 @@ def create_oauth_router(db_path: Path | None = None, api_key_getter: Any = None)
                     (access_token, refresh_token, effective_cid, crow["scope"], crow["resource"], acc_exp, ref_exp, now_iso),
                 )
 
+            logger.info("[oauth] POST /oauth/token 200 ISSUED client_id=%s token_prefix=%s scope=%r", effective_cid, access_token[:12], crow["scope"])
             return JSONResponse(
                 status_code=200,
-                headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+                headers=NO_STORE_HEADERS,
                 content={
                     "access_token": access_token,
                     "token_type": "Bearer",
@@ -476,9 +599,16 @@ def create_oauth_router(db_path: Path | None = None, api_key_getter: Any = None)
             with db_session(db_path) as conn:
                 trow = conn.execute("SELECT * FROM oauth_tokens WHERE refresh_token = ?", (rt,)).fetchone()
                 if not trow or trow["revoked"] or str(trow["refresh_expires_at"]) <= now_iso:
-                    return JSONResponse(status_code=400, content={"error": "invalid_grant", "error_description": "Invalid refresh_token"})
+                    logger.warning("[oauth] POST /oauth/token 400 invalid refresh_token client_id=%s", client_id)
+                    return JSONResponse(status_code=400, headers=NO_STORE_HEADERS, content={"error": "invalid_grant", "error_description": "Invalid refresh_token"})
                 if client_id and trow["client_id"] != client_id:
-                    return JSONResponse(status_code=400, content={"error": "invalid_grant", "error_description": "client_id mismatch"})
+                    logger.warning("[oauth] POST /oauth/token 400 refresh client_id mismatch req=%s expected=%s", client_id, trow["client_id"])
+                    return JSONResponse(status_code=400, headers=NO_STORE_HEADERS, content={"error": "invalid_grant", "error_description": "client_id mismatch"})
+
+                cl_row = conn.execute("SELECT * FROM oauth_clients WHERE client_id = ?", (trow["client_id"],)).fetchone()
+                if cl_row and cl_row["client_secret"] and client_secret and not hmac.compare_digest(client_secret, cl_row["client_secret"]):
+                    logger.warning("[oauth] POST /oauth/token 401 refresh invalid_client client_id=%s", trow["client_id"])
+                    return JSONResponse(status_code=401, headers=NO_STORE_HEADERS, content={"error": "invalid_client"})
 
                 conn.execute("UPDATE oauth_tokens SET revoked = 1 WHERE refresh_token = ?", (rt,))
                 new_at = "nhat_" + secrets.token_urlsafe(32)
@@ -496,9 +626,10 @@ def create_oauth_router(db_path: Path | None = None, api_key_getter: Any = None)
                     (new_at, new_rt, trow["client_id"], trow["scope"], trow["resource"], acc_exp, ref_exp, now_iso),
                 )
 
+            logger.info("[oauth] POST /oauth/token 200 REFRESHED client_id=%s token_prefix=%s", trow["client_id"], new_at[:12])
             return JSONResponse(
                 status_code=200,
-                headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+                headers=NO_STORE_HEADERS,
                 content={
                     "access_token": new_at,
                     "token_type": "Bearer",
@@ -508,7 +639,8 @@ def create_oauth_router(db_path: Path | None = None, api_key_getter: Any = None)
                 },
             )
 
-        return JSONResponse(status_code=400, content={"error": "unsupported_grant_type"})
+        logger.warning("[oauth] POST /oauth/token 400 unsupported_grant_type grant_type=%r keys=%s", grant_type, sorted(params.keys()))
+        return JSONResponse(status_code=400, headers=NO_STORE_HEADERS, content={"error": "unsupported_grant_type"})
 
     @router.post("/oauth/revoke")
     async def revoke_token(request: Request) -> JSONResponse:

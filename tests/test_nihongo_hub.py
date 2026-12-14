@@ -511,3 +511,53 @@ def test_mcp_oauth2_pkce_dcr_flow(temp_db: Path, monkeypatch: pytest.MonkeyPatch
         )
         assert ref_resp.status_code == 200
         assert ref_resp.json()["access_token"].startswith("nhat_")
+
+        # 8. Confidential client (Google-style client_secret_post + Basic Auth + missing Content-Type tolerance)
+        reg2 = client.post(
+            "/oauth/register",
+            json={
+                "client_name": "Google",
+                "redirect_uris": ["https://oauth-redirect.googleusercontent.com/r/custom-mcp-test"],
+                "token_endpoint_auth_method": "client_secret_post",
+                "grant_types": ["authorization_code", "refresh_token"],
+                "response_types": ["code"],
+            },
+        )
+        assert reg2.status_code == 201
+        cid2 = reg2.json()["client_id"]
+        csec2 = reg2.json()["client_secret"]
+        assert csec2.startswith("nhs_")
+
+        ok_post2 = client.post(
+            "/oauth/authorize",
+            follow_redirects=False,
+            data={
+                "client_id": cid2,
+                "redirect_uri": "https://oauth-redirect.googleusercontent.com/r/custom-mcp-test",
+                "state": "opaque_state+with/chars==",
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "scope": "mcp:tools nihongo:read nihongo:write",
+                "decision": "approve",
+                "api_key": "test_secret_key_123",
+            },
+        )
+        assert ok_post2.status_code == 302
+        qs2 = parse_qs(urlparse(ok_post2.headers["location"]).query)
+        assert qs2["state"][0] == "opaque_state+with/chars=="
+        code2 = qs2["code"][0]
+
+        basic_hdr = base64.b64encode(f"{cid2}:{csec2}".encode("utf-8")).decode("ascii")
+        raw_body = (
+            f"grant_type=authorization_code&code={code2}"
+            f"&redirect_uri=https%3A%2F%2Foauth-redirect.googleusercontent.com%2Fr%2Fcustom-mcp-test"
+            f"&code_verifier={verifier}"
+        ).encode("utf-8")
+        tok2 = client.post(
+            "/oauth/token",
+            content=raw_body,
+            headers={"Authorization": f"Basic {basic_hdr}"},
+        )
+        assert tok2.status_code == 200
+        assert tok2.json()["access_token"].startswith("nhat_")
+        assert tok2.json()["refresh_token"].startswith("nhrt_")
