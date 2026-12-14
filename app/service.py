@@ -1228,9 +1228,46 @@ def get_review_candidates(
             ).fetchall()
             _add_rows(seed_rows, "N5-N1 基座新知识探索", limit)
 
+        # Attach recent mistake history as non-restrictive background context for AI variant generation
+        if selected:
+            wrong_qrows = conn.execute(
+                """
+                SELECT eq.exam_id, eq.order_no, eq.prompt, eq.user_answer, eq.correct_answer,
+                       eq.mistake_reason, eq.graded_at, eq.knowledge_item_ids_json
+                FROM exam_questions eq
+                WHERE eq.graded_at IS NOT NULL AND (eq.is_correct = 0 OR eq.score < 1.0)
+                ORDER BY eq.graded_at DESC, eq.id DESC
+                LIMIT 200
+                """
+            ).fetchall()
+            mistakes_by_item: dict[int, list[dict[str, Any]]] = {}
+            for wq in wrong_qrows:
+                try:
+                    lids = json.loads(wq["knowledge_item_ids_json"] or "[]")
+                except Exception:
+                    lids = []
+                for lid in lids:
+                    bucket = mistakes_by_item.setdefault(int(lid), [])
+                    if len(bucket) < 2:
+                        bucket.append(
+                            {
+                                "exam_id": wq["exam_id"],
+                                "prompt": wq["prompt"],
+                                "user_answer": wq["user_answer"],
+                                "correct_answer": wq["correct_answer"],
+                                "mistake_reason": wq["mistake_reason"],
+                                "graded_at": wq["graded_at"],
+                            }
+                        )
+            for cand in selected:
+                rm = mistakes_by_item.get(cand["id"])
+                if rm:
+                    cand["recent_mistakes"] = rm
+
     return {
         "focus_mode": focus_mode,
         "count": len(selected),
+        "design_note": "recent_mistakes 仅为历史失误背景参考，请自由发散拓展新语境、形近/近义对比与多样题型，无需局限于原题或单一错因。",
         "graduation_rules": {
             "streak": cfg["graduation_streak"],
             "distinct_days": cfg["graduation_distinct_days"],
@@ -1702,6 +1739,109 @@ def _build_grading_summary(
     }
 
 
+def list_mistakes(
+    *,
+    resolved: str = "all",
+    limit: int = 50,
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    """
+    Aggregate all wrong or partial-credit exam questions into an automatic Mistakes Notebook.
+    A mistake is considered 'resolved' once every linked knowledge item has been answered correctly
+    strictly after the mistake timestamp (or reached mastered).
+    """
+    limit = max(1, min(200, int(limit)))
+    with db_session(db_path) as conn:
+        qrows = conn.execute(
+            """
+            SELECT eq.*, e.title AS exam_title, e.source_ai AS exam_source_ai
+            FROM exam_questions eq
+            JOIN exams e ON e.id = eq.exam_id
+            WHERE eq.graded_at IS NOT NULL AND (eq.is_correct = 0 OR eq.score < 1.0)
+            ORDER BY eq.graded_at DESC, eq.id DESC
+            LIMIT 300
+            """
+        ).fetchall()
+
+        all_item_ids: set[int] = set()
+        parsed_rows: list[tuple[dict[str, Any], list[int]]] = []
+        for r in qrows:
+            qd = dict(r)
+            lids = [int(i) for i in json.loads(qd.pop("knowledge_item_ids_json", "[]") or "[]")]
+            qd["options"] = json.loads(qd.pop("options_json", "[]") or "[]")
+            qd["acceptable_answers"] = json.loads(qd.pop("acceptable_answers_json", "[]") or "[]")
+            qd["knowledge_item_ids"] = lids
+            qd["is_correct"] = bool(qd["is_correct"])
+            all_item_ids.update(lids)
+            parsed_rows.append((qd, lids))
+
+        item_map: dict[int, dict[str, Any]] = {}
+        latest_ok_map: dict[int, str] = {}
+        if all_item_ids:
+            ph = ",".join(["?"] * len(all_item_ids))
+            irows = conn.execute(
+                f"""
+                SELECT id, term, reading, item_type, jlpt_level, meaning_zh,
+                       status, proficiency_score, streak, wrong_count, lapse_count
+                FROM knowledge_items WHERE id IN ({ph})
+                """,
+                list(all_item_ids),
+            ).fetchall()
+            for ir in irows:
+                item_map[ir["id"]] = dict(ir)
+
+            ok_rows = conn.execute(
+                f"""
+                SELECT item_id, MAX(reviewed_at) AS max_ok_at
+                FROM review_logs
+                WHERE item_id IN ({ph}) AND is_correct = 1 AND rating >= 3
+                GROUP BY item_id
+                """,
+                list(all_item_ids),
+            ).fetchall()
+            for orow in ok_rows:
+                if orow["max_ok_at"]:
+                    latest_ok_map[orow["item_id"]] = orow["max_ok_at"]
+
+    all_mistakes: list[dict[str, Any]] = []
+    unresolved_count = 0
+    resolved_count = 0
+
+    for qd, lids in parsed_rows:
+        linked = [item_map[i] for i in lids if i in item_map]
+        graded_at = qd.get("graded_at") or ""
+        if linked:
+            is_resolved = all(
+                (li["status"] == "mastered")
+                or (latest_ok_map.get(li["id"], "") > graded_at and li["streak"] >= 1)
+                for li in linked
+            )
+        else:
+            is_resolved = False
+
+        if is_resolved:
+            resolved_count += 1
+        else:
+            unresolved_count += 1
+
+        qd["linked_items"] = linked
+        qd["is_resolved"] = is_resolved
+        qd["severity"] = "wrong" if not qd["is_correct"] else "partial"
+
+        if resolved == "unresolved" and is_resolved:
+            continue
+        if resolved == "resolved" and not is_resolved:
+            continue
+        all_mistakes.append(qd)
+
+    return {
+        "total": len(all_mistakes),
+        "unresolved_count": unresolved_count,
+        "resolved_count": resolved_count,
+        "mistakes": all_mistakes[:limit],
+    }
+
+
 def list_captures(limit: int = 30, db_path: Path | None = None) -> list[dict[str, Any]]:
     with db_session(db_path) as conn:
         rows = conn.execute(
@@ -1797,6 +1937,8 @@ def get_learning_dashboard(db_path: Path | None = None) -> dict[str, Any]:
 
         captures_count = conn.execute("SELECT COUNT(*) FROM captures").fetchone()[0]
 
+    mistake_summary = list_mistakes(resolved="all", limit=1, db_path=db_path)
+
     active_total = total_items - status_counts.get("unseen", 0)
     mastered_total = status_counts.get("mastered", 0)
 
@@ -1811,6 +1953,7 @@ def get_learning_dashboard(db_path: Path | None = None) -> dict[str, Any]:
             "reviews_today": reviews_today,
             "pending_exams": pending_exams,
             "captures_total": captures_count,
+            "unresolved_mistakes": mistake_summary["unresolved_count"],
         },
         "status_counts": status_counts,
         "level_breakdown": level_breakdown,

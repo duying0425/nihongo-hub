@@ -336,8 +336,26 @@ def test_fastapi_and_streamable_http_mcp_endpoints(temp_db: Path):
         tool_names = [t["name"] for t in tools_resp.json()["result"]["tools"]]
         assert "tool_ingest_study_notes" in tool_names
         assert "tool_get_review_candidates" in tool_names
+        assert "tool_list_mistakes" in tool_names
         assert "tool_create_exam" in tool_names
         assert "tool_submit_exam_grading" in tool_names
+
+        # Grade one question wrong and verify automatic Mistakes Notebook + recent_mistakes context
+        exam_id = auto.json()["id"]
+        grade_resp = client.post(
+            f"/api/v1/exams/{exam_id}/grade",
+            json={
+                "graded_by": "pytest_ai",
+                "results": [
+                    {"order_no": 1, "user_answer": "wrong", "is_correct": False, "mistake_reason": "测试错因"}
+                ],
+            },
+        )
+        assert grade_resp.status_code == 200
+        m_resp = client.get("/api/v1/mistakes?resolved=unresolved")
+        assert m_resp.status_code == 200
+        assert m_resp.json()["unresolved_count"] == 1
+        assert m_resp.json()["mistakes"][0]["mistake_reason"] == "测试错因"
 
         # Actually invoke an MCP tool over Streamable HTTP
         call_resp = client.post(

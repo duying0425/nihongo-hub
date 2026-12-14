@@ -39,6 +39,7 @@ from app.service import (
     ingest_study_notes,
     list_captures,
     list_exams,
+    list_mistakes,
     lookup_knowledge,
     record_quick_review,
     submit_exam_grading,
@@ -209,6 +210,13 @@ def create_app(db_path: Path | None = None) -> FastAPI:
     @app.get("/api/v1/captures")
     def api_captures(limit: int = Query(30, ge=1, le=100)) -> list[dict[str, Any]]:
         return list_captures(limit=limit, db_path=db_path)
+
+    @app.get("/api/v1/mistakes")
+    def api_mistakes(
+        resolved: str = "all",
+        limit: int = Query(50, ge=1, le=200),
+    ) -> dict[str, Any]:
+        return list_mistakes(resolved=resolved, limit=limit, db_path=db_path)
 
     @app.get("/api/v1/review/candidates")
     def api_review_candidates(

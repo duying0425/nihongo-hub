@@ -94,6 +94,19 @@ p { margin: 0; }
   background: var(--surface-2); color: var(--ink-2); border: 1px solid var(--rule);
 }
 .nav-badge.accent { background: var(--indigo); color: #fff; border-color: transparent; }
+.nav-badge.danger { background: var(--ng-bg); color: var(--ng); border-color: transparent; }
+
+.mistake-card {
+  background: var(--surface); border: 1px solid var(--rule); border-left: 4px solid var(--ng);
+  border-radius: var(--radius); padding: 16px 20px; box-shadow: var(--shadow);
+}
+.mistake-card.partial { border-left-color: var(--warn); }
+.mistake-card.resolved { border-left-color: var(--ok); opacity: 0.9; }
+.ans-compare { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 10px; }
+.ans-box { padding: 9px 12px; border-radius: 8px; font-size: 13.5px; }
+.ans-box.wrong { background: var(--ng-bg); color: var(--ng); }
+.ans-box.right { background: var(--ok-bg); color: var(--ok); }
+@media (max-width: 720px) { .ans-compare { grid-template-columns: 1fr; } }
 
 .sidebar-footer { border-top: 1px solid var(--rule); padding-top: 12px; display: flex; flex-direction: column; gap: 6px; }
 .status-pill { font-size: 12px; color: var(--ok); padding: 4px 8px; }

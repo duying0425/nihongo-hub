@@ -238,15 +238,24 @@ def _make_question_for_item(
 def generate_auto_exam(
     payload: AutoExamRequest, db_path: Path | None = None
 ) -> dict[str, Any]:
-    cand_resp = get_review_candidates(
-        limit=payload.count,
-        jlpt_levels=payload.jlpt_levels or None,
-        item_types=payload.item_types or None,
-        focus_mode=payload.focus_mode,
-        include_mastered_spot_check=payload.include_mastered_spot_check,
-        db_path=db_path,
-    )
-    candidates = cand_resp["candidates"]
+    if payload.item_ids:
+        with db_session(db_path) as conn:
+            ph = ",".join(["?"] * len(payload.item_ids))
+            rows = conn.execute(
+                f"SELECT * FROM knowledge_items WHERE id IN ({ph})",
+                [int(i) for i in payload.item_ids],
+            ).fetchall()
+            candidates = [serialize_item(r) for r in rows]
+    else:
+        cand_resp = get_review_candidates(
+            limit=payload.count,
+            jlpt_levels=payload.jlpt_levels or None,
+            item_types=payload.item_types or None,
+            focus_mode=payload.focus_mode,
+            include_mastered_spot_check=payload.include_mastered_spot_check,
+            db_path=db_path,
+        )
+        candidates = cand_resp["candidates"]
     if not candidates:
         raise ValueError("当前筛选条件下没有可用的知识点，请放宽等级或类型筛选")
 

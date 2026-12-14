@@ -21,6 +21,7 @@ from app.service import (
     get_review_candidates,
     ingest_study_notes,
     list_exams,
+    list_mistakes,
     lookup_knowledge,
     submit_exam_grading,
     update_knowledge_status,
@@ -46,7 +47,8 @@ MCP_INSTRUCTIONS = """
 
 【闭环二：每日智能出卷、答题与判分回写】
 1. 当用户要求“出卷子 / 每日测验 / 考考我”时：
-   - 调用 `get_review_candidates` 获取依据 FSRS 遗忘曲线和薄弱项排序的待考知识点清单；
+   - 调用 `get_review_candidates` 获取依据 FSRS 遗忘曲线和薄弱项排序的待考知识点清单（如返回了 `recent_mistakes` 仅作历史背景参考，出题时请自由发散拓展新语境、同族/形近/近义对比与多样题型，不要局限于原题或单一错因）；
+   - 也可调用 `tool_list_mistakes` 查看待攻克错题集；
    - 基于这些知识点设计贴合真实语境的考题（可混合 single_choice、reading、kanji、conjugation、fill_blank、translation、short_answer），每道题务必填写对应的 `knowledge_item_ids`；
    - 调用 `create_exam` 将考卷持久化写入系统，把返回的 `web_url`（可在网页端做题）连同题目一起发给用户，让用户选择在网页端答题或直接在对话中作答。
 2. 当用户在对话里交卷，或在 Web 端提交了待 AI 批改的主观题时：
@@ -201,6 +203,18 @@ def build_mcp_server() -> Any:
             res = _proxy_request("POST", "/api/v1/exams", body=payload.model_dump())
         else:
             res = create_exam(payload)
+        return json.dumps(res, ensure_ascii=False)
+
+    @mcp.tool()
+    def tool_list_mistakes(resolved: str = "unresolved", limit: int = 30) -> str:
+        """
+        查看系统自动汇总的错题本（含答错和未满分的考卷题目、用户错答、参考答案、错因与关联知识点当前状态）。
+        resolved 可选: unresolved (仅待攻克) | resolved (后续已复测修复) | all (全部)
+        """
+        if REMOTE_API_URL:
+            res = _proxy_request("GET", "/api/v1/mistakes", params={"resolved": resolved, "limit": limit})
+        else:
+            res = list_mistakes(resolved=resolved, limit=limit)
         return json.dumps(res, ensure_ascii=False)
 
     @mcp.tool()

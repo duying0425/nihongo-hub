@@ -27,8 +27,11 @@
         <button class="nav-item" data-view="exams">
           <span class="nav-icon">試</span> 每日考卷 <span class="nav-badge accent" id="navPendingExams">0</span>
         </button>
+        <button class="nav-item" data-view="mistakes">
+          <span class="nav-icon">錯</span> 错题本 <span class="nav-badge danger" id="navMistakesCount">0</span>
+        </button>
         <button class="nav-item" data-view="inbox">
-          <span class="nav-icon">拾</span> 采集箱与疑问本
+          <span class="nav-icon">拾</span> AI 采集记录
         </button>
         <button class="nav-item" data-view="references">
           <span class="nav-icon">表</span> 速查参考手册
@@ -243,52 +246,55 @@
         <div id="examBookletContainer" class="hidden"></div>
       </section>
 
-      <!-- VIEW 4: INBOX & CAPTURES -->
+      <!-- VIEW 4: MISTAKES NOTEBOOK -->
+      <section class="view" id="view-mistakes">
+        <header class="page-header">
+          <div>
+            <p class="eyebrow">AUTOMATIC MISTAKE NOTEBOOK</p>
+            <h1>自动错题本（答错与瑕疵题自动沉淀）</h1>
+          </div>
+          <div class="header-actions">
+            <button class="btn btn-secondary" id="btnCopyAiMistakePrompt">📋 复制指令让 AI 自由出变式卷</button>
+            <button class="btn btn-primary" id="btnDrillMistakes">🎯 一键按错题知识点出巩固卷</button>
+          </div>
+        </header>
+
+        <div class="tab-bar" id="mistakeTabs">
+          <button class="tab active" data-resolved="unresolved">待攻克 (<span id="mCountUnresolved">0</span>)</button>
+          <button class="tab" data-resolved="resolved">后续已复测修复 (<span id="mCountResolved">0</span>)</button>
+          <button class="tab" data-resolved="all">全部记录</button>
+        </div>
+
+        <div id="mistakesListContainer" class="stack-list"></div>
+      </section>
+
+      <!-- VIEW 5: AI CAPTURE LOG -->
       <section class="view" id="view-inbox">
         <header class="page-header">
           <div>
-            <p class="eyebrow">AI CAPTURE LOG &amp; DOUBT NOTEBOOK</p>
-            <h1>碎片采集箱与疑问解构本</h1>
+            <p class="eyebrow">AI CAPTURE AUDIT LOG</p>
+            <h1>AI 采集与疑问解构记录</h1>
+          </div>
+          <div class="header-actions">
+            <button class="btn btn-ghost" id="btnRefreshCaptures">刷新</button>
           </div>
         </header>
 
         <div class="two-col">
           <div class="card">
             <div class="card-head">
-              <h2>跨 AI 采集入库历史</h2>
-              <button class="btn btn-sm btn-ghost" id="btnRefreshCaptures">刷新</button>
+              <h2>外部 AI 入库回执（Codex / Claude / Gemini）</h2>
             </div>
+            <p class="hint">平时直接把日语截图或句子发给任意连了 MCP 的 AI 工具，每次自动解析入库的原始输入与回执都会沉淀在这里。</p>
             <div id="capturesList" class="stack-list"></div>
           </div>
 
           <div class="card">
             <div class="card-head">
-              <h2>手动记一条日语疑问 / 句子解构</h2>
+              <h2>AI 沉淀的疑问解构卡片</h2>
             </div>
-            <p class="hint">平时你也可以直接把截图或句子丢给 Codex / Claude / Gemini，它们会自动调用 MCP 接口录入到这里。</p>
-            <form id="quickDoubtForm" class="form-stack">
-              <label>
-                <span>疑问标题（如：～限って 的消极语感）</span>
-                <input type="text" id="doubtTitle" class="input" required placeholder="简短概括你遇到的疑问或记忆冲突点" />
-              </label>
-              <label>
-                <span>遇到的日语原句</span>
-                <textarea id="doubtSentence" class="textarea" rows="3" placeholder="粘贴原句，例如：仕事ができない人に限って、褒められるもんだよね"></textarea>
-              </label>
-              <label>
-                <span>我的困惑 / 与记忆不一致之处</span>
-                <textarea id="doubtPoint" class="textarea" rows="2" placeholder="当时卡在哪儿了？"></textarea>
-              </label>
-              <label>
-                <span>解答结论（可先留空，回头让 AI 补充）</span>
-                <textarea id="doubtResolution" class="textarea" rows="3" placeholder="核实后的正确理解"></textarea>
-              </label>
-              <label>
-                <span>关联词汇/语法（逗号分隔，自动关联词库）</span>
-                <input type="text" id="doubtRelated" class="input" placeholder="例如：限る, 褒める" />
-              </label>
-              <button type="submit" class="btn btn-primary">存入疑问本并加入复习</button>
-            </form>
+            <p class="hint">AI 根据你的提问提取出的原句认知冲突点与解答结论，同样纳入 FSRS 复习队列。</p>
+            <div id="questionCardsList" class="stack-list"></div>
           </div>
         </div>
       </section>

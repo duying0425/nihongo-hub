@@ -143,9 +143,10 @@ class ExamCreateRequest(BaseModel):
 
 class AutoExamRequest(BaseModel):
     title: str = ""
-    count: int = Field(15, ge=3, le=60)
+    count: int = Field(15, ge=1, le=60)
     jlpt_levels: list[str] = Field(default_factory=list)
     item_types: list[str] = Field(default_factory=list)
+    item_ids: list[int] = Field(default_factory=list, description="可选：直接指定要考核的知识点 ID 列表（如错题专项复测）")
     focus_mode: Literal["balanced", "due_first", "weak_first", "new_first", "verb_drill", "grammar_drill"] = "balanced"
     include_mastered_spot_check: bool = True
 

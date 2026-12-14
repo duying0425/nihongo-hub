@@ -43,6 +43,8 @@ const state = {
   currentExam: null,
   draftAnswers: {},
   draftSelfRatings: {},
+  mistakeFilter: "unresolved",
+  lastMistakesData: null,
   references: null,
   activeRefKey: "verb_conjugation",
   apiKey: localStorage.getItem("nihongo_api_key") || "",
@@ -127,7 +129,8 @@ function switchView(viewName, updateHash = true) {
     document.getElementById("examHubContainer").classList.remove("hidden");
     document.getElementById("examBookletContainer").classList.add("hidden");
     loadExamList();
-  } else if (viewName === "inbox") loadCaptures();
+  } else if (viewName === "mistakes") loadMistakes();
+  else if (viewName === "inbox") loadCaptures();
   else if (viewName === "references") loadReferences();
   else if (viewName === "integrations") loadIntegrations();
 }
@@ -143,7 +146,7 @@ function handleHashRoute() {
     }
   }
   const view = h.replace(/^#/, "") || "dashboard";
-  if (["dashboard", "knowledge", "exams", "inbox", "references", "integrations"].includes(view)) {
+  if (["dashboard", "knowledge", "exams", "mistakes", "inbox", "references", "integrations"].includes(view)) {
     switchView(view, false);
   } else {
     switchView("dashboard", false);
@@ -157,6 +160,7 @@ async function loadDashboard() {
     const t = data.totals;
     document.getElementById("navActiveCount").textContent = t.active_learning_pool;
     document.getElementById("navPendingExams").textContent = t.pending_exams;
+    document.getElementById("navMistakesCount").textContent = t.unresolved_mistakes ?? 0;
 
     document.getElementById("dashboardKpis").innerHTML = `
       <div class="kpi-card">
@@ -174,15 +178,15 @@ async function loadDashboard() {
         <div class="kpi-value ok">${t.mastered}</div>
         <div class="kpi-sub">活跃池掌握率 ${t.active_learning_pool ? Math.round((100 * t.mastered) / t.active_learning_pool) : 0}%</div>
       </div>
-      <div class="kpi-card">
-        <div class="kpi-label">今日已完成复习题次</div>
-        <div class="kpi-value accent">${t.reviews_today}</div>
-        <div class="kpi-sub">待处理考卷 ${t.pending_exams} 份</div>
+      <div class="kpi-card" style="cursor:pointer" onclick="location.hash='#mistakes'">
+        <div class="kpi-label">待攻克错题</div>
+        <div class="kpi-value" style="color:var(--ng)">${t.unresolved_mistakes ?? 0}</div>
+        <div class="kpi-sub">点击进入错题本 →</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label">AI 采集记录</div>
-        <div class="kpi-value">${t.captures_total}</div>
-        <div class="kpi-sub">支持 Codex / Claude / Gemini</div>
+        <div class="kpi-label">今日完成复习题次</div>
+        <div class="kpi-value accent">${t.reviews_today}</div>
+        <div class="kpi-sub">AI 采集 ${t.captures_total} 次 · 待办卷 ${t.pending_exams} 份</div>
       </div>
     `;
 
@@ -934,71 +938,166 @@ window.copyAiGradePrompt = function (examId) {
   copyText(txt, "已复制给 AI 的精批指令！");
 };
 
-/* ---------- Captures & Doubt Notebook ---------- */
-async function loadCaptures() {
+/* ---------- Mistakes Notebook ---------- */
+async function loadMistakes() {
   try {
-    const list = await apiFetch("/api/v1/captures?limit=40");
-    const el = document.getElementById("capturesList");
-    if (!list.length) {
-      el.innerHTML = `<div class="empty-state">还没有 AI 采集记录。把日语截图或句子发给配置了 MCP 的 Codex / Claude / Gemini，或用右侧表单手记一条试试！</div>`;
+    const data = await apiFetch(`/api/v1/mistakes?resolved=${encodeURIComponent(state.mistakeFilter)}&limit=100`);
+    state.lastMistakesData = data;
+    document.getElementById("mCountUnresolved").textContent = data.unresolved_count;
+    document.getElementById("mCountResolved").textContent = data.resolved_count;
+    document.getElementById("navMistakesCount").textContent = data.unresolved_count;
+
+    document.querySelectorAll("#mistakeTabs .tab").forEach((b) => {
+      b.classList.toggle("active", b.dataset.resolved === state.mistakeFilter);
+    });
+
+    const el = document.getElementById("mistakesListContainer");
+    if (!data.mistakes.length) {
+      el.innerHTML = `<div class="card empty-state">${
+        state.mistakeFilter === "unresolved"
+          ? "当前没有待攻克的错题，继续保持！"
+          : "暂无符合条件的错题记录。"
+      }</div>`;
       return;
     }
-    el.innerHTML = list
-      .map(
-        (c) => `
-        <div class="detail-box" style="margin-top:0">
-          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
-            <span class="badge b-type">来源：${esc(c.source_ai)}</span>
-            <span class="muted">${esc(c.created_at.replace("T", " ").slice(0, 16))}</span>
-          </div>
-          <div class="jp" style="font-size:14.5px; margin-bottom:6px;">${esc(c.raw_input)}</div>
-          <div style="font-size:13px; color:var(--ok); font-weight:600;">${esc(c.summary)}</div>
-        </div>
-      `
-      )
+
+    el.innerHTML = data.mistakes
+      .map((m) => {
+        const cardCls = m.is_resolved ? "resolved" : m.severity === "partial" ? "partial" : "";
+        const statusPill = m.is_resolved
+          ? `<span class="badge b-mastered">✓ 后续已复测修复</span>`
+          : m.severity === "partial"
+          ? `<span class="badge b-learning">🟡 瑕疵待打磨 (${Math.round((m.score || 0) * 100)}%)</span>`
+          : `<span class="badge b-danger" style="background:var(--ng-bg);color:var(--ng)">✕ 答错待攻克</span>`;
+        const linkedHtml = (m.linked_items || [])
+          .map(
+            (li) =>
+              `<span class="chip jp" onclick="jumpToItem(${li.id})">${esc(li.term)}${li.reading && li.reading !== li.term ? `(${esc(li.reading)})` : ""} · ${esc(STATUS_LABELS[li.status] || li.status)} · ${li.proficiency_score}分</span>`
+          )
+          .join("");
+
+        return `
+          <article class="mistake-card ${cardCls}">
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:8px;">
+              <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+                <strong style="cursor:pointer; color:var(--indigo)" onclick="openExamByHash(${m.exam_id})">考卷 #${m.exam_id} 第 ${m.order_no} 题</strong>
+                <span class="badge b-type">${esc(QTYPE_LABELS[m.question_type] || m.question_type)}</span>
+                ${statusPill}
+              </div>
+              <span class="muted">${esc((m.graded_at || "").replace("T", " ").slice(0, 16))} · 批改：${esc(m.graded_by || "system")}</span>
+            </div>
+
+            <div class="q-prompt" style="margin-bottom:8px">${esc(m.prompt)}</div>
+            ${m.context_ja ? `<div class="q-context">${esc(m.context_ja)}</div>` : ""}
+
+            <div class="ans-compare">
+              <div class="ans-box wrong"><strong>你的作答：</strong><span class="jp">${esc(m.user_answer || "（未作答）")}</span></div>
+              <div class="ans-box right"><strong>参考答案：</strong><span class="jp">${esc(m.correct_answer || "—")}</span></div>
+            </div>
+
+            ${m.mistake_reason ? `<div style="margin-top:10px; font-size:13.5px;"><strong>错因摘要：</strong>${esc(m.mistake_reason)}</div>` : ""}
+            ${m.ai_feedback ? `<div style="margin-top:6px; font-size:13.5px; color:var(--ink-2); white-space:pre-wrap"><strong>评语：</strong>${esc(m.ai_feedback)}</div>` : ""}
+            ${m.explanation ? `<div style="margin-top:6px; font-size:13px; color:var(--ink-3); white-space:pre-wrap"><strong>解析：</strong>${esc(m.explanation)}</div>` : ""}
+
+            ${
+              linkedHtml
+                ? `<div class="chip-wrap" style="margin-top:12px; align-items:center;"><span class="muted">关联知识点：</span>${linkedHtml}</div>`
+                : ""
+            }
+          </article>
+        `;
+      })
       .join("");
   } catch (err) {
-    showToast(`加载采集箱失败：${err.message}`);
+    showToast(`加载错题本失败：${err.message}`);
   }
 }
 
-async function handleQuickDoubtSubmit(ev) {
-  ev.preventDefault();
-  const title = document.getElementById("doubtTitle").value.trim();
-  const sentence = document.getElementById("doubtSentence").value.trim();
-  const point = document.getElementById("doubtPoint").value.trim();
-  const resolution = document.getElementById("doubtResolution").value.trim();
-  const related = document
-    .getElementById("doubtRelated")
-    .value.split(/[,，]/)
-    .map((x) => x.trim())
-    .filter(Boolean);
-
+async function drillMistakeItems() {
+  const data = state.lastMistakesData || (await apiFetch("/api/v1/mistakes?resolved=unresolved&limit=50"));
+  const ids = [];
+  const seen = new Set();
+  for (const m of data.mistakes || []) {
+    if (m.is_resolved) continue;
+    for (const li of m.linked_items || []) {
+      if (!seen.has(li.id)) {
+        seen.add(li.id);
+        ids.push(li.id);
+      }
+    }
+  }
+  if (!ids.length) {
+    showToast("当前没有待攻克的错题知识点！");
+    return;
+  }
   try {
-    const res = await apiFetch("/api/v1/ingest", {
+    const exam = await apiFetch("/api/v1/exams/auto", {
       method: "POST",
       body: JSON.stringify({
-        source_ai: "web_manual",
-        raw_input: sentence || title,
-        summary: `手动记录疑问：${title}`,
-        items: [],
-        questions: [
-          {
-            title,
-            source_sentence: sentence,
-            doubt_point: point,
-            ai_resolution: resolution,
-            tags: ["疑问本"],
-            related_terms: related,
-          },
-        ],
+        title: `${new Date().toISOString().slice(0, 10)} 错题知识点专项巩固卷`,
+        count: ids.length,
+        item_ids: ids,
+        focus_mode: "weak_first",
+        include_mastered_spot_check: false,
       }),
     });
-    showToast(`已记录疑问：${res.summary}`);
-    document.getElementById("quickDoubtForm").reset();
-    loadCaptures();
+    showToast(`已针对 ${ids.length} 个错题知识点生成巩固卷 #${exam.id}`);
+    location.hash = `#exam/${exam.id}`;
   } catch (err) {
-    showToast(`记录失败：${err.message}`);
+    showToast(`生成错题卷失败：${err.message}`);
+  }
+}
+
+/* ---------- AI Capture Audit Log & Question Cards ---------- */
+async function loadCaptures() {
+  try {
+    const [list, qData] = await Promise.all([
+      apiFetch("/api/v1/captures?limit=40"),
+      apiFetch("/api/v1/knowledge?item_type=question&limit=40&sort_by=recent"),
+    ]);
+    const el = document.getElementById("capturesList");
+    if (!list.length) {
+      el.innerHTML = `<div class="empty-state">还没有 AI 采集记录。把日语截图或句子直接发给 Codex / Claude / Gemini，它们会自动调用 MCP 写入这里。</div>`;
+    } else {
+      el.innerHTML = list
+        .map(
+          (c) => `
+          <div class="detail-box" style="margin-top:0">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+              <span class="badge b-type">来源：${esc(c.source_ai)}</span>
+              <span class="muted">${esc(c.created_at.replace("T", " ").slice(0, 16))}</span>
+            </div>
+            <div class="jp" style="font-size:14.5px; margin-bottom:6px;">${esc(c.raw_input)}</div>
+            <div style="font-size:13px; color:var(--ok); font-weight:600;">${esc(c.summary)}</div>
+          </div>
+        `
+        )
+        .join("");
+    }
+
+    const qEl = document.getElementById("questionCardsList");
+    if (!qData.items.length) {
+      qEl.innerHTML = `<div class="empty-state">暂无疑问解构卡片。平时问 AI 某个日语疑问时，AI 会自动把你的困惑与解答沉淀到这里。</div>`;
+    } else {
+      qEl.innerHTML = qData.items
+        .map((q) => {
+          const ex = q.extra || {};
+          return `
+            <div class="detail-box" style="margin-top:0; cursor:pointer" onclick="jumpToItem(${q.id})">
+              <div style="display:flex; justify-content:space-between; gap:8px; align-items:center;">
+                <strong>${esc(q.term)}</strong>
+                ${statusBadge(q.status)}
+              </div>
+              ${ex.source_sentence ? `<div class="jp muted" style="margin-top:4px">${esc(ex.source_sentence)}</div>` : ""}
+              ${q.meaning_zh ? `<div style="margin-top:4px; font-size:13px">困惑：${esc(q.meaning_zh)}</div>` : ""}
+              ${q.explanation ? `<div style="margin-top:4px; font-size:13px; color:var(--ink-2)">解答：${esc(q.explanation)}</div>` : ""}
+            </div>
+          `;
+        })
+        .join("");
+    }
+  } catch (err) {
+    showToast(`加载采集记录失败：${err.message}`);
   }
 }
 
@@ -1193,9 +1292,22 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("btnGenerateExam").addEventListener("click", () => generateAutoExam(false));
   document.getElementById("btnRefreshExams").addEventListener("click", loadExamList);
 
+  // Mistakes Notebook
+  document.querySelectorAll("#mistakeTabs .tab").forEach((b) => {
+    b.addEventListener("click", () => {
+      state.mistakeFilter = b.dataset.resolved;
+      loadMistakes();
+    });
+  });
+  document.getElementById("btnDrillMistakes").addEventListener("click", drillMistakeItems);
+  document.getElementById("btnCopyAiMistakePrompt").addEventListener("click", () => {
+    const prompt =
+      "请调用 nihongo-hub 的 tool_list_mistakes(resolved='unresolved') 和 tool_get_review_candidates，了解我最近的薄弱知识点，然后自由发散出 10 道全新的变式实战题（不要拘泥于原题和单一错因，可以拓展同族词、形近词、新职场/生活语境与不同题型），调用 tool_create_exam 写入系统并发给我作答！";
+    copyText(prompt, "已复制给 AI 的变式出题指令！");
+  });
+
   // Inbox
   document.getElementById("btnRefreshCaptures").addEventListener("click", loadCaptures);
-  document.getElementById("quickDoubtForm").addEventListener("submit", handleQuickDoubtSubmit);
 
   // References
   document.querySelectorAll("#refTabs .tab").forEach((b) => {
