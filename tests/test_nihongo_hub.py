@@ -405,6 +405,7 @@ def test_mcp_oauth2_pkce_dcr_flow(temp_db: Path, monkeypatch: pytest.MonkeyPatch
         asm = client.get("/.well-known/oauth-authorization-server").json()
         assert asm["registration_endpoint"].endswith("/oauth/register")
         assert "S256" in asm["code_challenge_methods_supported"]
+        assert asm["authorization_response_iss_parameter_supported"] is True
 
         # 3. Dynamic Client Registration (RFC 7591)
         reg = client.post(
@@ -472,6 +473,7 @@ def test_mcp_oauth2_pkce_dcr_flow(temp_db: Path, monkeypatch: pytest.MonkeyPatch
         assert ok_post.status_code == 302
         qs = parse_qs(urlparse(ok_post.headers["location"]).query)
         assert qs["state"][0] == "xyz999"
+        assert qs["iss"][0] == asm["issuer"]
         code = qs["code"][0]
 
         # 5. Token exchange with PKCE verifier

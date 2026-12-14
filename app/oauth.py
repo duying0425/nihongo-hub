@@ -226,6 +226,7 @@ def create_oauth_router(db_path: Path | None = None, api_key_getter: Any = None)
             "token_endpoint_auth_methods_supported": ["none", "client_secret_post", "client_secret_basic"],
             "code_challenge_methods_supported": ["S256", "plain"],
             "scopes_supported": ["mcp:tools", "nihongo:read", "nihongo:write"],
+            "authorization_response_iss_parameter_supported": True,
         }
 
     @router.post("/oauth/register")
@@ -353,7 +354,10 @@ def create_oauth_router(db_path: Path | None = None, api_key_getter: Any = None)
             return HTMLResponse("<h3>无效的 redirect_uri（未在客户端注册列表中）。</h3>", status_code=400, headers=NO_STORE_HEADERS)
         if response_type != "code":
             return RedirectResponse(
-                _append_query_params(redirect_uri, {"error": "unsupported_response_type", "state": state}),
+                _append_query_params(
+                    redirect_uri,
+                    {"error": "unsupported_response_type", "state": state, "iss": _issuer_url(request)},
+                ),
                 status_code=302,
                 headers=NO_STORE_HEADERS,
             )
@@ -396,7 +400,10 @@ def create_oauth_router(db_path: Path | None = None, api_key_getter: Any = None)
         if decision != "approve":
             logger.info("[oauth] POST /oauth/authorize denied client_id=%s", client_id)
             return RedirectResponse(
-                _append_query_params(redirect_uri, {"error": "access_denied", "state": state}),
+                _append_query_params(
+                    redirect_uri,
+                    {"error": "access_denied", "state": state, "iss": _issuer_url(request)},
+                ),
                 status_code=302,
                 headers=NO_STORE_HEADERS,
             )
@@ -438,12 +445,14 @@ def create_oauth_router(db_path: Path | None = None, api_key_getter: Any = None)
                 (code, client_id, redirect_uri, code_challenge, code_challenge_method, scope, resource, exp_iso, now_iso),
             )
 
-        target_url = _append_query_params(redirect_uri, {"code": code, "state": state})
+        issuer = _issuer_url(request)
+        target_url = _append_query_params(redirect_uri, {"code": code, "state": state, "iss": issuer})
         logger.info(
-            "[oauth] POST /oauth/authorize APPROVED client_id=%s code_prefix=%s state_len=%d redirect_host=%s %s",
+            "[oauth] POST /oauth/authorize APPROVED client_id=%s code_prefix=%s state_len=%d iss=%s redirect_host=%s %s",
             client_id,
             code[:12],
             len(state),
+            issuer,
             urlparse(redirect_uri).netloc,
             _req_meta(request),
         )
