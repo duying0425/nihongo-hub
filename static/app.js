@@ -69,6 +69,16 @@ async function apiFetch(path, options = {}) {
   if (state.apiKey) headers["X-API-Key"] = state.apiKey;
   const resp = await fetch(path, { ...options, headers });
   if (resp.status === 401) {
+    if (!apiFetch._prompting) {
+      apiFetch._prompting = true;
+      const entered = prompt("此 Nihongo Hub 实例已启用 API Key 保护，请输入 NIHONGO_API_KEY（将保存在本机浏览器）：", state.apiKey);
+      apiFetch._prompting = false;
+      if (entered && entered.trim()) {
+        state.apiKey = entered.trim();
+        localStorage.setItem("nihongo_api_key", state.apiKey);
+        return apiFetch(path, options);
+      }
+    }
     showToast("需要配置正确的 API Key（点击左下角 🔑 API Key 配置）");
     throw new Error("Unauthorized");
   }

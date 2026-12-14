@@ -257,8 +257,16 @@ def create_app(db_path: Path | None = None) -> FastAPI:
 
     @app.get("/api/v1/integrations")
     def api_integrations(request: Request) -> dict[str, Any]:
-        base = str(request.base_url).rstrip("/")
+        # Respect reverse proxy X-Forwarded-Proto / NIHONGO_PUBLIC_URL when behind EdgeOne / Nginx
+        base = PUBLIC_URL if PUBLIC_URL and "localhost" not in PUBLIC_URL else str(request.base_url).rstrip("/")
         proj_dir = str(BASE_DIR).replace("\\", "\\\\")
+        http_entry: dict[str, Any] = {"url": f"{base}/mcp"}
+        stdio_env: dict[str, str] = {"NIHONGO_PUBLIC_URL": base}
+        if API_KEY:
+            http_entry["headers"] = {"X-API-Key": "<YOUR_NIHONGO_API_KEY>"}
+            stdio_env["NIHONGO_API_URL"] = base
+            stdio_env["NIHONGO_API_KEY"] = "<YOUR_NIHONGO_API_KEY>"
+        codex_headers = '\nhttp_headers = { "X-API-Key" = "<YOUR_NIHONGO_API_KEY>" }' if API_KEY else ""
         return {
             "base_url": base,
             "mcp_http_url": f"{base}/mcp",
@@ -270,23 +278,19 @@ def create_app(db_path: Path | None = None) -> FastAPI:
                         "command": "python",
                         "args": ["-m", "app.mcp_server"],
                         "cwd": str(BASE_DIR),
-                        "env": {
-                            "NIHONGO_PUBLIC_URL": base,
-                        },
+                        "env": stdio_env,
                     }
                 }
             },
             "streamable_http_mcp_config": {
                 "mcpServers": {
-                    "nihongo-hub": {
-                        "url": f"{base}/mcp",
-                    }
+                    "nihongo-hub": http_entry,
                 }
             },
             "codex_toml_snippet": (
                 "[mcp_servers.nihongo_hub]\n"
-                f'url = "{base}/mcp"\n\n'
-                "# 或本机 stdio 模式：\n"
+                f'url = "{base}/mcp"{codex_headers}\n\n'
+                "# 或本机 stdio 代理模式：\n"
                 "# [mcp_servers.nihongo_hub]\n"
                 '# command = "python"\n'
                 '# args = ["-m", "app.mcp_server"]\n'
