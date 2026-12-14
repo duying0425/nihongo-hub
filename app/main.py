@@ -8,6 +8,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from urllib.parse import parse_qs
 
 from app.config import API_KEY, BASE_DIR, PORT, PUBLIC_URL, STATIC_DIR
 from app.db import db_session, init_db
@@ -48,6 +49,36 @@ from app.service import (
 )
 
 
+class APIKeyASGIMiddleware:
+    """Pure ASGI API key middleware (avoids BaseHTTPMiddleware deadlock with Streamable HTTP MCP)."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http" or not API_KEY:
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
+        if (path.startswith("/api/v1/") or path.startswith("/mcp")) and path != "/api/v1/health":
+            raw_headers = {k.decode("latin1").lower(): v.decode("latin1").strip() for k, v in scope.get("headers", [])}
+            header_key = raw_headers.get("x-api-key", "")
+            auth = raw_headers.get("authorization", "")
+            bearer = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+            qs = parse_qs(scope.get("query_string", b"").decode("latin1"))
+            query_key = (qs.get("api_key", [""])[0] or "").strip()
+            if API_KEY not in (header_key, bearer, query_key):
+                resp = JSONResponse(
+                    status_code=401,
+                    content={"detail": "Unauthorized: invalid or missing API Key (X-API-Key / Bearer token)."},
+                )
+                await resp(scope, receive, send)
+                return
+
+        await self.app(scope, receive, send)
+
+
 def create_app(db_path: Path | None = None) -> FastAPI:
     # Build Streamable HTTP MCP sub-app (stateless mode works cleanly across Docker/NAS restarts)
     mcp_srv = build_mcp_server()
@@ -79,24 +110,7 @@ def create_app(db_path: Path | None = None) -> FastAPI:
         allow_headers=["*"],
     )
 
-    @app.middleware("http")
-    async def api_key_guard(request: Request, call_next: Any):
-        if API_KEY and (
-            request.url.path.startswith("/api/v1/")
-            or request.url.path.startswith("/mcp")
-        ):
-            if request.url.path == "/api/v1/health":
-                return await call_next(request)
-            header_key = request.headers.get("X-API-Key", "").strip()
-            auth = request.headers.get("Authorization", "").strip()
-            bearer = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
-            query_key = request.query_params.get("api_key", "").strip()
-            if API_KEY not in (header_key, bearer, query_key):
-                return JSONResponse(
-                    status_code=401,
-                    content={"detail": "Unauthorized: invalid or missing API Key (X-API-Key / Bearer token)."},
-                )
-        return await call_next(request)
+    app.add_middleware(APIKeyASGIMiddleware)
 
     # Note: Streamable HTTP MCP app is mounted at "/" after all FastAPI routes so POST /mcp returns 200 directly without 307 redirect.
 
