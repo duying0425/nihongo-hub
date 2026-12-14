@@ -177,6 +177,10 @@ def _seed_jlpt_grammar(conn: Any, now: str) -> int:
     seen_keys: set[str] = {
         r[0] for r in conn.execute("SELECT canonical_key FROM knowledge_items WHERE item_type = 'grammar'").fetchall()
     }
+    seen_title_lvl: set[tuple[str, str]] = {
+        (r[0], r[1])
+        for r in conn.execute("SELECT term, jlpt_level FROM knowledge_items WHERE item_type = 'grammar'").fetchall()
+    }
     batch: list[tuple[Any, ...]] = []
     inserted = 0
 
@@ -185,12 +189,15 @@ def _seed_jlpt_grammar(conn: Any, now: str) -> int:
         if not title:
             continue
         lvl = normalize_text(str(g.get("jlptLevel") or "")).upper()
+        if (title, lvl) in seen_title_lvl:
+            continue
         ck = make_canonical_key("grammar", title)
         if ck in seen_keys:
             ck = f"{ck}:{lvl.lower()}"
         if ck in seen_keys:
             continue
         seen_keys.add(ck)
+        seen_title_lvl.add((title, lvl))
 
         meaning_zh = normalize_text(str(g.get("meaningCn") or ""))
         meaning_en = normalize_text(str(g.get("meaningEn") or ""))

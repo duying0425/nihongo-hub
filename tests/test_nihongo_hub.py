@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from app import config
+from app import config, main as main_mod
 from app.db import init_db
 from app.main import create_app
 from app.mastery import apply_review
@@ -39,6 +39,7 @@ from app.service import (
 def temp_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     db_file = tmp_path / "test_nihongo.db"
     monkeypatch.setattr(config, "DB_PATH", db_file)
+    monkeypatch.setattr(main_mod, "API_KEY", "")
     init_db(db_file)
     return db_file
 
