@@ -281,6 +281,32 @@ def test_dual_mode_exam_web_and_ai_grading(temp_db: Path):
     assert get_knowledge_item(id1, db_path=temp_db)["correct_count"] == 1
     assert get_knowledge_item(id2, db_path=temp_db)["correct_count"] == 1
 
+    # Blank / skipped objective choice should grade as wrong with explicit "主动留空（不会）" mistake_reason
+    exam_blank = create_exam(
+        ExamCreateRequest(
+            title="留空不蒙测试",
+            source_ai="gemini",
+            questions=[
+                ExamQuestionCreate(
+                    question_type="single_choice",
+                    prompt="请选择「検収」的正确含义",
+                    options=["验收", "检讨", "收集", "修理"],
+                    correct_answer="验收",
+                    knowledge_item_ids=[id1],
+                )
+            ],
+        ),
+        db_path=temp_db,
+    )
+    blank_res = submit_web_exam(
+        exam_blank["id"],
+        WebExamSubmitRequest(answers=[WebAnswerItem(question_id=exam_blank["questions"][0]["id"], user_answer="")]),
+        db_path=temp_db,
+    )
+    assert blank_res is not None
+    assert blank_res["questions"][0]["is_correct"] is False
+    assert blank_res["questions"][0]["mistake_reason"] == "主动留空（不会）"
+
 
 def test_fastapi_and_streamable_http_mcp_endpoints(temp_db: Path):
     app = create_app(db_path=temp_db)

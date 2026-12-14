@@ -893,7 +893,23 @@ function renderExamBooklet() {
               </div>`;
             })
             .join("")}
-        </div>`;
+        </div>
+        ${
+          !graded
+            ? `<div style="margin-top:8px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+                <span class="muted" style="font-size:12px">${
+                  val
+                    ? "再次点击已选项可取消选择；不会的题请直接留空，避免蒙对掩盖薄弱点"
+                    : "不会的题请直接留空交卷（自动记入错题本与重点巩固，不靠蒙）"
+                }</span>
+                ${
+                  val
+                    ? `<button type="button" class="btn btn-sm btn-ghost" onclick="clearOption(${q.id})">✕ 取消选择（不会/留空）</button>`
+                    : ""
+                }
+              </div>`
+            : ""
+        }`;
       } else if (isObj) {
         inputHtml = `<input type="text" class="input full-width jp" style="font-size:16px" ${graded ? "disabled" : ""}
           value="${esc(val)}" placeholder="输入你的日语答案..." oninput="setDraftAnswer(${q.id}, this.value)" />`;
@@ -945,9 +961,12 @@ function renderExamBooklet() {
         feedbackHtml = `<div class="feedback-box pending">⏳ 已保存你的作答，等待外部 AI 批改并回写。</div>`;
       }
 
-      const linkedHtml = (q.linked_items || [])
-        .map((li) => `<span class="badge b-level" style="cursor:pointer" onclick="jumpToItem(${li.id})">${esc(li.term)} · ${esc(STATUS_LABELS[li.status] || li.status)}</span>`)
-        .join(" ");
+      // Only reveal linked knowledge items AFTER grading so prompts don't leak answers during the exam
+      const linkedHtml = graded
+        ? (q.linked_items || [])
+            .map((li) => `<span class="badge b-level" style="cursor:pointer" onclick="jumpToItem(${li.id})">${esc(li.term)} · ${esc(STATUS_LABELS[li.status] || li.status)}</span>`)
+            .join(" ")
+        : "";
 
       return `
         <article class="question-card ${cardCls}" id="q-card-${q.order_no}">
@@ -1017,7 +1036,17 @@ window.backToExamHub = function () {
 window.pickOption = function (qid, optIndex) {
   const q = state.currentExam.questions.find((x) => x.id === qid);
   if (!q) return;
-  state.draftAnswers[qid] = q.options[optIndex];
+  const picked = q.options[optIndex];
+  if (state.draftAnswers[qid] === picked) {
+    delete state.draftAnswers[qid];
+  } else {
+    state.draftAnswers[qid] = picked;
+  }
+  renderExamBooklet();
+};
+
+window.clearOption = function (qid) {
+  delete state.draftAnswers[qid];
   renderExamBooklet();
 };
 
@@ -1444,7 +1473,7 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("btnDrillMistakes").addEventListener("click", drillMistakeItems);
   document.getElementById("btnCopyAiMistakePrompt").addEventListener("click", () => {
     const prompt =
-      "请调用 nihongo-hub 的 tool_list_mistakes(resolved='unresolved') 和 tool_get_review_candidates，了解我最近的薄弱知识点，然后自由发散出 10 道全新的变式实战题（不要拘泥于原题和单一错因，可以拓展同族词、形近词、新职场/生活语境与不同题型），调用 tool_create_exam 写入系统并发给我作答！";
+      "请调用 nihongo-hub 的 tool_list_mistakes(resolved='unresolved') 和 tool_get_review_candidates，了解我最近的薄弱知识点，然后自由发散出 10 道全新的变式实战题（不要拘泥于原题和单一错因，可以拓展同族词、形近词、新职场/生活语境与不同题型；注意题干里不要在括号中剧透考点、错误定位或目标语法名，解析全放 explanation），调用 tool_create_exam 写入系统并发给我作答！";
     copyText(prompt, "已复制给 AI 的变式出题指令！");
   });
 

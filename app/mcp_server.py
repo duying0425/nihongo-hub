@@ -56,6 +56,10 @@ MCP_INSTRUCTIONS = """
    - 调用 `get_review_candidates` 获取依据 FSRS 遗忘曲线和薄弱项排序的待考知识点清单（如返回了 `recent_mistakes` 仅作历史背景参考，出题时请自由发散拓展新语境、同族/形近/近义对比与多样题型，不要局限于原题或单一错因）；
    - 也可调用 `tool_list_mistakes` 查看待攻克错题集；
    - 基于这些知识点设计贴合真实语境的考题（可混合 single_choice、reading、kanji、conjugation、fill_blank、translation、short_answer），每道题务必填写对应的 `knowledge_item_ids`；
+   - **【出题禁泄题铁律（务必遵守）】**：
+     * `prompt`（题干）和 `context_ja`（例句）**严禁剧透考点、错因定位、目标语法名、答案词形或括号内的解题线索**！
+     * 例如改错题**不要**写「存在 2 处错误（① 逆接「ながら」的搭配限制；② 请求对方允许自己做某事的句型误用）」，只写「下面这句职场发言存在 2 处语法或敬语使用不当之处，请改写为自然、得体的完整日语敬语句」；翻译/造句题也不要在括号里直接剧透目标语法名或答案词（除非仅做语体要求，如“请用敬语表达”）。
+     * 所有考点拆解、错因定位、语法限制、辨析要点**一律放进 `explanation` 字段**（交卷批改后才会展示给用户）。
    - 调用 `create_exam` 将考卷持久化写入系统，把返回的 `web_url`（可在网页端做题）连同题目一起发给用户，让用户选择在网页端答题或直接在对话中作答。
 2. 当用户在对话里交卷，或在 Web 端提交了待 AI 批改的主观题时：
    - 如需核对原题或 Web 端作答内容，先调用 `get_exam_detail`；
@@ -210,7 +214,8 @@ def build_mcp_server() -> Any:
         创建一份持久化考卷写入系统并返回考卷 ID 与 Web 端作答链接（web_url）。
         questions 每项字段:
           - question_type: single_choice | reading | kanji | conjugation | fill_blank | reorder | translation | sentence_correction | short_answer
-          - prompt (必填), context_ja, options ([str]), correct_answer, acceptable_answers ([str]), explanation, knowledge_item_ids ([int])
+          - prompt (必填，严禁在题干或括号里剧透考点名称、错误定位、目标语法/答案提示！考点拆解请放 explanation),
+            context_ja, options ([str]), correct_answer, acceptable_answers ([str]), explanation (交卷后展示的解析), knowledge_item_ids ([int])
         """
         payload = ExamCreateRequest(
             title=title,
@@ -404,8 +409,9 @@ def build_mcp_server() -> Any:
         """基于系统 FSRS 复习队列生成今日日语考卷。"""
         return (
             f"请先调用 `tool_get_review_candidates(limit={count}, focus_mode='{focus_mode}')` 拉取我今天最该巩固的知识点，"
-            "再为我出一份高质量、有语境的日语测验卷（混合读音、动词自他/变形、语法填空、近义辨析、翻译造句），"
-            "并调用 `tool_create_exam` 存入系统返回 Web 作答链接和题目列表，等我交卷后用 `tool_submit_exam_grading` 判分回写。"
+            "再为我出一份高质量、有语境的日语测验卷（混合读音、动词自他/变形、语法填空、近义辨析、病句改错、翻译造句）。"
+            "注意：题干 prompt 里绝对不要在括号中剧透考点名称、错因定位或答案词提示，把考点拆解都放到 explanation 字段里。"
+            "然后调用 `tool_create_exam` 存入系统返回 Web 作答链接和题目列表，等我交卷后用 `tool_submit_exam_grading` 判分回写。"
         )
 
     return mcp

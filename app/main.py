@@ -395,7 +395,8 @@ def create_app(db_path: Path | None = None) -> FastAPI:
             ),
             "ai_exam_prompt": (
                 "请调用 nihongo-hub 的 get_review_candidates(limit=12, focus_mode='balanced') 获取我今天最该巩固的日语知识点，"
-                "结合真实日语职场与生活语境为我出 12 道考题（混合单选、汉字写假名、动词自他/变形、语法填空、近义辨析与中译日），"
+                "结合真实日语职场与生活语境为我出 12 道考题（混合单选、汉字写假名、动词自他/变形、语法填空、近义辨析、病句改错与中译日）。"
+                "注意：题干中不要剧透考点、错误定位或答案提示（例如不要在括号里写出考查的语法名或错误原因），所有考点解析统一放入 explanation 字段。"
                 "调用 create_exam 写入系统并把 Web 作答链接和题目发给我。等我交卷后，你再调用 submit_exam_grading 判分并汇报哪些词条升级或毕业了。"
             ),
             "ai_grade_web_prompt": (

@@ -1516,17 +1516,26 @@ def submit_web_exam(
                 and bool((qd["correct_answer"] or "").strip())
             )
 
+            mistake_reason = ""
             if can_auto_grade:
                 is_ok = _check_objective_match(user_answer, qd["correct_answer"], acceptable, options)
                 rating = 3 if is_ok else 1
                 score = 1.0 if is_ok else 0.0
-                feedback = "系统自动判分：回答正确" if is_ok else f"系统自动判分：参考答案「{qd['correct_answer']}」"
+                if is_ok:
+                    feedback = "系统自动判分：回答正确"
+                elif not user_answer:
+                    feedback = f"主动留空（不会，已记入错题本并安排重点巩固）｜参考答案「{qd['correct_answer']}」"
+                    mistake_reason = "主动留空（不会）"
+                else:
+                    feedback = f"系统自动判分：参考答案「{qd['correct_answer']}」"
                 graded_by = "system_auto"
             elif self_rating is not None:
                 rating = int(self_rating)
                 is_ok = rating >= 2
                 score = {1: 0.0, 2: 0.6, 3: 0.9, 4: 1.0}[rating]
                 feedback = f"Web 自评完成（评级 {rating}/4）"
+                if not is_ok and not user_answer:
+                    mistake_reason = "主动留空（不会）"
                 graded_by = "self_review"
             else:
                 # Save user answer and wait for AI grading
@@ -1542,10 +1551,10 @@ def submit_web_exam(
                 """
                 UPDATE exam_questions
                 SET user_answer = ?, is_correct = ?, score = ?, rating = ?,
-                    ai_feedback = ?, graded_by = ?, graded_at = ?
+                    ai_feedback = ?, mistake_reason = ?, graded_by = ?, graded_at = ?
                 WHERE id = ?
                 """,
-                (user_answer, 1 if is_ok else 0, score, rating, feedback, graded_by, now, qid),
+                (user_answer, 1 if is_ok else 0, score, rating, feedback, mistake_reason, graded_by, now, qid),
             )
             graded_count += 1
             if is_ok:
