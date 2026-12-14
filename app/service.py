@@ -1,0 +1,1822 @@
+from __future__ import annotations
+
+import json
+import re
+import unicodedata
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from app.config import DEFAULT_MASTERY_SETTINGS, PUBLIC_URL
+from app.db import db_session, utc_now_iso
+from app.mastery import apply_review, compute_proficiency_score, compute_retrievability
+from app.models import (
+    ExamCreateRequest,
+    ExamGradingRequest,
+    IngestRequest,
+    KnowledgeItemInput,
+    KnowledgeUpdateRequest,
+    MasterySettingsUpdate,
+    QuickReviewRequest,
+    StatusUpdateRequest,
+    WebExamSubmitRequest,
+)
+
+PRODUCTION_QUESTION_TYPES = {
+    "reading",
+    "kanji",
+    "conjugation",
+    "fill_blank",
+    "reorder",
+    "translation",
+    "sentence_correction",
+    "short_answer",
+}
+
+OBJECTIVE_QUESTION_TYPES = {
+    "single_choice",
+    "reading",
+    "kanji",
+    "conjugation",
+    "fill_blank",
+    "reorder",
+}
+
+
+def normalize_text(text: str) -> str:
+    if not text:
+        return ""
+    s = unicodedata.normalize("NFKC", text).strip()
+    s = re.sub(r"\s+", " ", s)
+    return s
+
+
+def normalize_for_key(text: str) -> str:
+    s = normalize_text(text).lower()
+    s = s.replace("〜", "~").replace("～", "~").replace("・", "").replace(" ", "")
+    return s
+
+
+def katakana_to_hiragana(text: str) -> str:
+    out = []
+    for ch in text:
+        code = ord(ch)
+        if 0x30A1 <= code <= 0x30F6:
+            out.append(chr(code - 0x60))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def make_canonical_key(item_type: str, term: str, reading: str = "") -> str:
+    t = normalize_for_key(term)
+    r = normalize_for_key(katakana_to_hiragana(reading))
+    if item_type in ("grammar", "nuance", "expression", "question", "keigo", "counter"):
+        return f"{item_type}:{t}"
+    return f"{item_type}:{t}:{r}"
+
+
+def normalize_answer_str(text: str) -> str:
+    s = unicodedata.normalize("NFKC", text or "").strip().lower()
+    s = re.sub(r"[\s。．.、,，！!？?「」『』()（）\[\]【】]", "", s)
+    return s
+
+
+def _normalize_examples(examples: list[Any]) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for ex in examples:
+        if isinstance(ex, str):
+            ja = ex.strip()
+            if not ja:
+                continue
+            item = {"ja": ja, "furigana": "", "zh": "", "source": ""}
+        elif hasattr(ex, "model_dump"):
+            item = ex.model_dump()
+        elif isinstance(ex, dict):
+            item = {
+                "ja": str(ex.get("ja") or "").strip(),
+                "furigana": str(ex.get("furigana") or "").strip(),
+                "zh": str(ex.get("zh") or "").strip(),
+                "source": str(ex.get("source") or "").strip(),
+            }
+        else:
+            continue
+        key = normalize_for_key(item["ja"])
+        if key and key not in seen:
+            seen.add(key)
+            out.append(item)
+    return out
+
+
+def _merge_examples(existing_json: str, new_examples: list[Any]) -> str:
+    try:
+        cur = json.loads(existing_json or "[]")
+    except Exception:
+        cur = []
+    merged = _normalize_examples(cur + list(new_examples))
+    return json.dumps(merged, ensure_ascii=False)
+
+
+def _merge_tags(existing_json: str, new_tags: list[str]) -> str:
+    try:
+        cur = json.loads(existing_json or "[]")
+    except Exception:
+        cur = []
+    seen = set()
+    out = []
+    for t in list(cur) + list(new_tags or []):
+        ts = normalize_text(str(t))
+        if ts and ts not in seen:
+            seen.add(ts)
+            out.append(ts)
+    return json.dumps(out, ensure_ascii=False)
+
+
+def _merge_extra(existing_json: str, new_extra: dict[str, Any]) -> str:
+    try:
+        cur = json.loads(existing_json or "{}")
+    except Exception:
+        cur = {}
+    if not isinstance(cur, dict):
+        cur = {}
+    for k, v in (new_extra or {}).items():
+        if v is not None and v != "" and v != [] and v != {}:
+            cur[k] = v
+    return json.dumps(cur, ensure_ascii=False)
+
+
+def serialize_item(row: Any) -> dict[str, Any]:
+    d = dict(row)
+    for field, default in (
+        ("examples_json", []),
+        ("tags_json", []),
+        ("extra_json", {}),
+        ("correct_dates_json", []),
+    ):
+        raw = d.pop(field, None)
+        target_name = field.replace("_json", "")
+        try:
+            d[target_name] = json.loads(raw) if raw else default
+        except Exception:
+            d[target_name] = default
+
+    # Compute live retrievability if reviewed
+    stability = float(d.get("fsrs_stability") or 0.0)
+    last_rev = d.get("last_reviewed_at")
+    if stability > 0 and last_rev:
+        try:
+            dt = datetime.fromisoformat(str(last_rev).replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            elapsed = max(0.0, (datetime.now(timezone.utc) - dt).total_seconds() / 86400.0)
+            d["retrievability"] = round(compute_retrievability(elapsed, stability), 3)
+        except Exception:
+            d["retrievability"] = None
+    else:
+        d["retrievability"] = None
+    return d
+
+
+def get_mastery_settings(db_path: Path | None = None) -> dict[str, Any]:
+    cfg = dict(DEFAULT_MASTERY_SETTINGS)
+    with db_session(db_path) as conn:
+        rows = conn.execute("SELECT key, value_json FROM settings").fetchall()
+        for r in rows:
+            try:
+                cfg[r["key"]] = json.loads(r["value_json"])
+            except Exception:
+                pass
+    return cfg
+
+
+def update_mastery_settings(
+    payload: MasterySettingsUpdate, db_path: Path | None = None
+) -> dict[str, Any]:
+    updates = payload.model_dump(exclude_none=True)
+    now = utc_now_iso()
+    with db_session(db_path) as conn:
+        for k, v in updates.items():
+            conn.execute(
+                """
+                INSERT INTO settings (key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+                """,
+                (k, json.dumps(v), now),
+            )
+    return get_mastery_settings(db_path)
+
+
+def lookup_knowledge(
+    *,
+    query: str = "",
+    item_type: str | None = None,
+    jlpt_level: str | None = None,
+    status: str | None = None,
+    active_only: bool = False,
+    tag: str | None = None,
+    source: str | None = None,
+    sort_by: str = "relevance",
+    limit: int = 30,
+    offset: int = 0,
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    limit = max(1, min(200, int(limit)))
+    offset = max(0, int(offset))
+    where: list[str] = []
+    params: list[Any] = []
+
+    if item_type and item_type != "all":
+        where.append("item_type = ?")
+        params.append(item_type)
+    if jlpt_level and jlpt_level != "all":
+        where.append("jlpt_level = ?")
+        params.append(jlpt_level.upper() if jlpt_level.upper() in ("N5", "N4", "N3", "N2", "N1", "CUSTOM") else jlpt_level)
+    if status and status != "all":
+        where.append("status = ?")
+        params.append(status)
+    if active_only:
+        where.append("status != 'unseen'")
+    if source and source != "all":
+        where.append("source = ?")
+        params.append(source)
+    if tag:
+        where.append("tags_json LIKE ?")
+        params.append(f"%{tag}%")
+
+    q_norm = normalize_text(query)
+    if q_norm:
+        like = f"%{q_norm}%"
+        q_hira = katakana_to_hiragana(q_norm)
+        like_hira = f"%{q_hira}%"
+        where.append(
+            "(term LIKE ? OR reading LIKE ? OR reading LIKE ? OR meaning_zh LIKE ? "
+            "OR meaning_en LIKE ? OR explanation LIKE ? OR tags_json LIKE ? OR personal_note LIKE ?)"
+        )
+        params.extend([like, like, like_hira, like, like, like, like, like])
+
+    where_sql = ("WHERE " + " AND ".join(where)) if where else ""
+
+    if sort_by == "proficiency_asc":
+        order_sql = "ORDER BY proficiency_score ASC, updated_at DESC"
+    elif sort_by == "proficiency_desc":
+        order_sql = "ORDER BY proficiency_score DESC, updated_at DESC"
+    elif sort_by == "recent":
+        order_sql = "ORDER BY updated_at DESC, id DESC"
+    elif sort_by == "due":
+        order_sql = "ORDER BY CASE WHEN next_review_at IS NULL THEN 1 ELSE 0 END, next_review_at ASC, id ASC"
+    elif sort_by == "level":
+        order_sql = (
+            "ORDER BY CASE jlpt_level WHEN 'N5' THEN 1 WHEN 'N4' THEN 2 WHEN 'N3' THEN 3 "
+            "WHEN 'N2' THEN 4 WHEN 'N1' THEN 5 ELSE 6 END, id ASC"
+        )
+    else:
+        if q_norm:
+            order_sql = (
+                "ORDER BY CASE "
+                "WHEN term = ? THEN 0 "
+                "WHEN reading = ? THEN 1 "
+                "WHEN term LIKE ? THEN 2 "
+                "WHEN reading LIKE ? THEN 3 "
+                "WHEN status != 'unseen' THEN 4 "
+                "ELSE 5 END, "
+                "CASE WHEN status != 'unseen' THEN 0 ELSE 1 END, "
+                "CASE jlpt_level WHEN 'N5' THEN 1 WHEN 'N4' THEN 2 WHEN 'N3' THEN 3 WHEN 'N2' THEN 4 WHEN 'N1' THEN 5 ELSE 6 END, id ASC"
+            )
+            order_params: list[Any] = [q_norm, katakana_to_hiragana(q_norm), f"{q_norm}%", f"{katakana_to_hiragana(q_norm)}%"]
+        else:
+            order_sql = (
+                "ORDER BY CASE status WHEN 'inbox' THEN 0 WHEN 'learning' THEN 1 WHEN 'reviewing' THEN 2 "
+                "WHEN 'familiar' THEN 3 WHEN 'mastered' THEN 4 ELSE 5 END, updated_at DESC, id ASC"
+            )
+            order_params = []
+
+    if sort_by != "relevance" or not q_norm:
+        order_params = []
+
+    with db_session(db_path) as conn:
+        total = conn.execute(f"SELECT COUNT(*) FROM knowledge_items {where_sql}", params).fetchone()[0]
+        rows = conn.execute(
+            f"SELECT * FROM knowledge_items {where_sql} {order_sql} LIMIT ? OFFSET ?",
+            params + order_params + [limit, offset],
+        ).fetchall()
+
+    return {
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "items": [serialize_item(r) for r in rows],
+    }
+
+
+def get_knowledge_item(item_id: int, db_path: Path | None = None) -> dict[str, Any] | None:
+    with db_session(db_path) as conn:
+        row = conn.execute("SELECT * FROM knowledge_items WHERE id = ?", (item_id,)).fetchone()
+        if not row:
+            return None
+        item = serialize_item(row)
+        logs = conn.execute(
+            "SELECT * FROM review_logs WHERE item_id = ? ORDER BY reviewed_at DESC LIMIT 20",
+            (item_id,),
+        ).fetchall()
+        item["recent_reviews"] = [dict(l) for l in logs]
+        return item
+
+
+def _find_matching_existing(
+    conn: Any, item: KnowledgeItemInput
+) -> Any | None:
+    term_n = normalize_text(item.term)
+    read_n = normalize_text(item.reading)
+    ck = make_canonical_key(item.item_type, term_n, read_n)
+
+    # 1. Exact canonical key
+    row = conn.execute("SELECT * FROM knowledge_items WHERE canonical_key = ?", (ck,)).fetchone()
+    if row:
+        return row
+
+    # 2. Cross-type match for vocab <-> verb (seed 10k stores verbs under item_type='verb' or 'vocab')
+    if item.item_type in ("vocab", "verb"):
+        other_type = "verb" if item.item_type == "vocab" else "vocab"
+        ck2 = make_canonical_key(other_type, term_n, read_n)
+        row = conn.execute("SELECT * FROM knowledge_items WHERE canonical_key = ?", (ck2,)).fetchone()
+        if row:
+            return row
+        if read_n:
+            row = conn.execute(
+                "SELECT * FROM knowledge_items WHERE item_type IN ('vocab', 'verb') AND term = ? AND reading = ? LIMIT 1",
+                (term_n, read_n),
+            ).fetchone()
+            if row:
+                return row
+        else:
+            row = conn.execute(
+                "SELECT * FROM knowledge_items WHERE item_type IN ('vocab', 'verb') AND term = ? ORDER BY CASE WHEN status != 'unseen' THEN 0 ELSE 1 END LIMIT 1",
+                (term_n,),
+            ).fetchone()
+            if row:
+                return row
+
+    # 3. Grammar fuzzy match ignoring leading ～ / 〜
+    if item.item_type == "grammar":
+        stripped = term_n.lstrip("～〜~")
+        if stripped:
+            rows = conn.execute(
+                "SELECT * FROM knowledge_items WHERE item_type = 'grammar' AND (term = ? OR term = ? OR term = ?) LIMIT 1",
+                (term_n, f"～{stripped}", stripped),
+            ).fetchall()
+            if rows:
+                return rows[0]
+
+    # 4. Exact term + item_type if reading was empty
+    if not read_n:
+        row = conn.execute(
+            "SELECT * FROM knowledge_items WHERE item_type = ? AND term = ? LIMIT 1",
+            (item.item_type, term_n),
+        ).fetchone()
+        if row:
+            return row
+
+    return None
+
+
+def create_single_knowledge_item(
+    item: KnowledgeItemInput, source: str = "manual", db_path: Path | None = None
+) -> dict[str, Any]:
+    now = utc_now_iso()
+    term_n = normalize_text(item.term)
+    read_n = normalize_text(item.reading)
+    ck = make_canonical_key(item.item_type, term_n, read_n)
+    init_status = item.initial_status or "inbox"
+    init_stab = 30.0 if init_status == "mastered" else 0.0
+    init_prof = compute_proficiency_score(
+        status=init_status,
+        stability=init_stab,
+        retrievability=1.0,
+        review_count=0,
+        correct_count=0,
+        streak=0,
+        distinct_correct_days=0,
+    )
+    next_rev = None if init_status == "unseen" else now
+    mastered_at = now if init_status == "mastered" else None
+
+    with db_session(db_path) as conn:
+        existing = _find_matching_existing(conn, item)
+        if existing:
+            # Update existing instead of throwing conflict
+            return _merge_existing_item(conn, existing, item, now)["item"]
+
+        cur = conn.execute(
+            """
+            INSERT INTO knowledge_items (
+                item_type, canonical_key, term, reading, jlpt_level, pos,
+                meaning_zh, meaning_en, explanation, examples_json, tags_json, extra_json,
+                source, personal_note, status, proficiency_score, fsrs_stability,
+                next_review_at, mastered_at, encounter_count, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+            """,
+            (
+                item.item_type,
+                ck,
+                term_n,
+                read_n,
+                normalize_text(item.jlpt_level).upper(),
+                normalize_text(item.pos),
+                normalize_text(item.meaning_zh),
+                normalize_text(item.meaning_en),
+                item.explanation.strip(),
+                json.dumps(_normalize_examples(item.examples), ensure_ascii=False),
+                json.dumps([normalize_text(t) for t in item.tags if normalize_text(t)], ensure_ascii=False),
+                json.dumps(item.extra or {}, ensure_ascii=False),
+                source,
+                item.personal_note.strip(),
+                init_status,
+                init_prof,
+                init_stab,
+                next_rev,
+                mastered_at,
+                now,
+                now,
+            ),
+        )
+        row = conn.execute("SELECT * FROM knowledge_items WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return serialize_item(row)
+
+
+def _merge_existing_item(
+    conn: Any, existing: Any, incoming: KnowledgeItemInput, now: str
+) -> dict[str, Any]:
+    ex_d = dict(existing)
+    item_id = ex_d["id"]
+    prev_status = ex_d["status"]
+    new_status = prev_status
+    action = "updated"
+    notice = ""
+
+    # Upgrade item_type vocab -> verb if incoming provides rich verb info
+    item_type = ex_d["item_type"]
+    if item_type == "vocab" and incoming.item_type == "verb":
+        item_type = "verb"
+
+    reading = ex_d["reading"] or normalize_text(incoming.reading)
+    jlpt_level = ex_d["jlpt_level"] or normalize_text(incoming.jlpt_level).upper()
+    pos = ex_d["pos"] or normalize_text(incoming.pos)
+    meaning_zh = ex_d["meaning_zh"]
+    inc_meaning = normalize_text(incoming.meaning_zh)
+    if inc_meaning and not meaning_zh:
+        meaning_zh = inc_meaning
+    elif inc_meaning and inc_meaning not in meaning_zh and len(meaning_zh) < 120:
+        # Keep original, append distinct nuance if concise
+        meaning_zh = f"{meaning_zh}；{inc_meaning}"
+
+    meaning_en = ex_d["meaning_en"] or normalize_text(incoming.meaning_en)
+    explanation = ex_d["explanation"]
+    if incoming.explanation.strip():
+        if not explanation:
+            explanation = incoming.explanation.strip()
+        elif incoming.explanation.strip() not in explanation:
+            explanation = f"{explanation}\n\n【补充】{incoming.explanation.strip()}"
+
+    personal_note = ex_d["personal_note"]
+    if incoming.personal_note.strip():
+        if not personal_note:
+            personal_note = incoming.personal_note.strip()
+        elif incoming.personal_note.strip() not in personal_note:
+            personal_note = f"{personal_note} / {incoming.personal_note.strip()}"
+
+    examples_json = _merge_examples(ex_d["examples_json"], incoming.examples)
+    tags_json = _merge_tags(ex_d["tags_json"], incoming.tags)
+    extra_json = _merge_extra(ex_d["extra_json"], incoming.extra)
+
+    next_review_at = ex_d["next_review_at"]
+    lapse_count = int(ex_d["lapse_count"] or 0)
+    streak = int(ex_d["streak"] or 0)
+    mastered_at = ex_d["mastered_at"]
+    proficiency_score = float(ex_d["proficiency_score"] or 0.0)
+    encounter_count = int(ex_d["encounter_count"] or 0) + 1
+
+    if prev_status == "unseen":
+        new_status = incoming.initial_status or "inbox"
+        next_review_at = now
+        proficiency_score = max(proficiency_score, 10.0)
+        action = "activated_from_seed"
+        notice = f"已从内置 {jlpt_level or '标准'} 知识库激活加入待巩固队列"
+    elif prev_status == "mastered":
+        if incoming.mark_confused:
+            new_status = "learning"
+            lapse_count += 1
+            streak = 0
+            mastered_at = None
+            next_review_at = now
+            proficiency_score = min(proficiency_score, 35.0)
+            action = "lapsed_from_mastered"
+            notice = "原为已学会，因本次遇到有疑问/遗忘，已回炉至 learning 重点复习"
+        else:
+            action = "already_mastered"
+            notice = "该知识点当前为「已学会」，已同步补充例句/笔记（如实际已忘，可标记回炉复习）"
+    else:
+        if incoming.mark_confused:
+            new_status = "learning"
+            streak = 0
+            next_review_at = now
+            notice = "已在学习中，本次标记为困惑点，已提升至优先复习"
+        else:
+            next_review_at = next_review_at or now
+            notice = f"已在学习队列（当前状态：{prev_status}），已合并补充信息"
+
+    conn.execute(
+        """
+        UPDATE knowledge_items
+        SET item_type = ?, reading = ?, jlpt_level = ?, pos = ?,
+            meaning_zh = ?, meaning_en = ?, explanation = ?,
+            examples_json = ?, tags_json = ?, extra_json = ?,
+            personal_note = ?, status = ?, proficiency_score = ?,
+            lapse_count = ?, streak = ?, next_review_at = ?,
+            mastered_at = ?, encounter_count = ?, updated_at = ?
+        WHERE id = ?
+        """,
+        (
+            item_type,
+            reading,
+            jlpt_level,
+            pos,
+            meaning_zh,
+            meaning_en,
+            explanation,
+            examples_json,
+            tags_json,
+            extra_json,
+            personal_note,
+            new_status,
+            proficiency_score,
+            lapse_count,
+            streak,
+            next_review_at,
+            mastered_at,
+            encounter_count,
+            now,
+            item_id,
+        ),
+    )
+
+    if action == "lapsed_from_mastered":
+        conn.execute(
+            """
+            INSERT INTO review_logs (
+                item_id, source, rating, is_correct, recall_depth,
+                prev_status, new_status, prev_stability, new_stability,
+                prev_proficiency, new_proficiency, note, reviewed_at
+            ) VALUES (?, 'ingest_lapse', 1, 0, 'recognition', ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                item_id,
+                prev_status,
+                new_status,
+                float(ex_d["fsrs_stability"] or 0.0),
+                max(1.0, float(ex_d["fsrs_stability"] or 0.0) * 0.25),
+                float(ex_d["proficiency_score"] or 0.0),
+                proficiency_score,
+                "日常采集反馈遗忘/困惑，自动回炉",
+                now,
+            ),
+        )
+
+    row = conn.execute("SELECT * FROM knowledge_items WHERE id = ?", (item_id,)).fetchone()
+    return {
+        "action": action,
+        "notice": notice,
+        "item": serialize_item(row),
+    }
+
+
+def ingest_study_notes(
+    payload: IngestRequest, db_path: Path | None = None
+) -> dict[str, Any]:
+    now = utc_now_iso()
+    receipt: dict[str, Any] = {
+        "created": [],
+        "activated_from_seed": [],
+        "updated": [],
+        "lapsed_from_mastered": [],
+        "already_mastered_notices": [],
+        "questions_logged": [],
+    }
+    extracted_ids: list[int] = []
+    term_to_id: dict[str, int] = {}
+
+    with db_session(db_path) as conn:
+        for incoming in payload.items:
+            existing = _find_matching_existing(conn, incoming)
+            if existing:
+                res = _merge_existing_item(conn, existing, incoming, now)
+                it = res["item"]
+                extracted_ids.append(it["id"])
+                term_to_id[normalize_text(it["term"])] = it["id"]
+                entry_summary = {
+                    "id": it["id"],
+                    "term": it["term"],
+                    "reading": it["reading"],
+                    "item_type": it["item_type"],
+                    "jlpt_level": it["jlpt_level"],
+                    "status": it["status"],
+                    "notice": res["notice"],
+                }
+                if res["action"] == "activated_from_seed":
+                    receipt["activated_from_seed"].append(entry_summary)
+                elif res["action"] == "lapsed_from_mastered":
+                    receipt["lapsed_from_mastered"].append(entry_summary)
+                elif res["action"] == "already_mastered":
+                    receipt["already_mastered_notices"].append(entry_summary)
+                else:
+                    receipt["updated"].append(entry_summary)
+            else:
+                term_n = normalize_text(incoming.term)
+                read_n = normalize_text(incoming.reading)
+                ck = make_canonical_key(incoming.item_type, term_n, read_n)
+                # Ensure canonical_key collision safety if reading differed slightly
+                if conn.execute("SELECT 1 FROM knowledge_items WHERE canonical_key = ?", (ck,)).fetchone():
+                    ck = f"{ck}:{int(datetime.now(timezone.utc).timestamp())}"
+                init_status = incoming.initial_status or "inbox"
+                init_stab = 30.0 if init_status == "mastered" else 0.0
+                init_prof = compute_proficiency_score(
+                    status=init_status,
+                    stability=init_stab,
+                    retrievability=1.0,
+                    review_count=0,
+                    correct_count=0,
+                    streak=0,
+                    distinct_correct_days=0,
+                )
+                cur = conn.execute(
+                    """
+                    INSERT INTO knowledge_items (
+                        item_type, canonical_key, term, reading, jlpt_level, pos,
+                        meaning_zh, meaning_en, explanation, examples_json, tags_json, extra_json,
+                        source, personal_note, status, proficiency_score, fsrs_stability,
+                        next_review_at, mastered_at, encounter_count, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                    """,
+                    (
+                        incoming.item_type,
+                        ck,
+                        term_n,
+                        read_n,
+                        normalize_text(incoming.jlpt_level).upper() or "CUSTOM",
+                        normalize_text(incoming.pos),
+                        normalize_text(incoming.meaning_zh),
+                        normalize_text(incoming.meaning_en),
+                        incoming.explanation.strip(),
+                        json.dumps(_normalize_examples(incoming.examples), ensure_ascii=False),
+                        json.dumps([normalize_text(t) for t in incoming.tags if normalize_text(t)], ensure_ascii=False),
+                        json.dumps(incoming.extra or {}, ensure_ascii=False),
+                        f"ai:{payload.source_ai}",
+                        incoming.personal_note.strip(),
+                        init_status,
+                        init_prof,
+                        init_stab,
+                        now,
+                        now if init_status == "mastered" else None,
+                        now,
+                        now,
+                    ),
+                )
+                new_id = cur.lastrowid
+                extracted_ids.append(new_id)
+                term_to_id[term_n] = new_id
+                receipt["created"].append(
+                    {
+                        "id": new_id,
+                        "term": term_n,
+                        "reading": read_n,
+                        "item_type": incoming.item_type,
+                        "jlpt_level": normalize_text(incoming.jlpt_level).upper() or "CUSTOM",
+                        "status": init_status,
+                        "notice": "新知识点已入库并加入待巩固队列",
+                    }
+                )
+
+        # Log doubt / question cards
+        for q in payload.questions:
+            linked_ids: list[int] = []
+            for rt in q.related_terms:
+                rt_n = normalize_text(rt)
+                if rt_n in term_to_id:
+                    linked_ids.append(term_to_id[rt_n])
+                else:
+                    found = conn.execute(
+                        "SELECT id FROM knowledge_items WHERE term = ? LIMIT 1", (rt_n,)
+                    ).fetchone()
+                    if found:
+                        linked_ids.append(found["id"])
+            title_n = normalize_text(q.title)
+            ck = f"question:{normalize_for_key(title_n)}:{int(datetime.now(timezone.utc).timestamp() * 1000)}"
+            extra = {
+                "source_sentence": q.source_sentence.strip(),
+                "doubt_point": q.doubt_point.strip(),
+                "ai_resolution": q.ai_resolution.strip(),
+                "linked_item_ids": sorted(set(linked_ids)),
+                "related_terms": q.related_terms,
+            }
+            examples = [{"ja": q.source_sentence.strip(), "furigana": "", "zh": "", "source": payload.source_ai}] if q.source_sentence.strip() else []
+            cur = conn.execute(
+                """
+                INSERT INTO knowledge_items (
+                    item_type, canonical_key, term, reading, jlpt_level, pos,
+                    meaning_zh, explanation, examples_json, tags_json, extra_json,
+                    source, personal_note, status, proficiency_score, next_review_at,
+                    encounter_count, created_at, updated_at
+                ) VALUES ('question', ?, ?, '', ?, '疑问解构', ?, ?, ?, ?, ?, ?, '', 'inbox', 10.0, ?, 1, ?, ?)
+                """,
+                (
+                    ck,
+                    title_n,
+                    normalize_text(q.jlpt_level).upper() or "CUSTOM",
+                    q.doubt_point.strip()[:200],
+                    q.ai_resolution.strip(),
+                    json.dumps(examples, ensure_ascii=False),
+                    json.dumps([normalize_text(t) for t in q.tags if normalize_text(t)] or ["疑问本"], ensure_ascii=False),
+                    json.dumps(extra, ensure_ascii=False),
+                    f"ai:{payload.source_ai}",
+                    now,
+                    now,
+                    now,
+                ),
+            )
+            qid = cur.lastrowid
+            extracted_ids.append(qid)
+            receipt["questions_logged"].append(
+                {
+                    "id": qid,
+                    "title": title_n,
+                    "linked_item_ids": extra["linked_item_ids"],
+                }
+            )
+
+        summary_parts = []
+        if receipt["created"]:
+            summary_parts.append(f"新增 {len(receipt['created'])} 条")
+        if receipt["activated_from_seed"]:
+            summary_parts.append(f"从 N5-N1 基座激活 {len(receipt['activated_from_seed'])} 条")
+        if receipt["updated"]:
+            summary_parts.append(f"更新合并 {len(receipt['updated'])} 条")
+        if receipt["lapsed_from_mastered"]:
+            summary_parts.append(f"已学会回炉 {len(receipt['lapsed_from_mastered'])} 条")
+        if receipt["already_mastered_notices"]:
+            summary_parts.append(f"已学会复现提示 {len(receipt['already_mastered_notices'])} 条")
+        if receipt["questions_logged"]:
+            summary_parts.append(f"记录疑问卡片 {len(receipt['questions_logged'])} 条")
+        summary_text = "；".join(summary_parts) if summary_parts else "已记录原始采集（未提取新条目）"
+
+        cur_cap = conn.execute(
+            """
+            INSERT INTO captures (
+                source_ai, raw_input, summary, status,
+                extracted_item_ids_json, ingest_receipt_json, created_at
+            ) VALUES (?, ?, ?, 'processed', ?, ?, ?)
+            """,
+            (
+                payload.source_ai,
+                payload.raw_input.strip(),
+                payload.summary.strip() or summary_text,
+                json.dumps(sorted(set(extracted_ids))),
+                json.dumps(receipt, ensure_ascii=False),
+                now,
+            ),
+        )
+        capture_id = cur_cap.lastrowid
+
+    return {
+        "capture_id": capture_id,
+        "source_ai": payload.source_ai,
+        "summary": summary_text,
+        "total_affected": len(set(extracted_ids)),
+        "receipt": receipt,
+    }
+
+
+def update_knowledge_item(
+    item_id: int, payload: KnowledgeUpdateRequest, db_path: Path | None = None
+) -> dict[str, Any] | None:
+    now = utc_now_iso()
+    with db_session(db_path) as conn:
+        row = conn.execute("SELECT * FROM knowledge_items WHERE id = ?", (item_id,)).fetchone()
+        if not row:
+            return None
+        cur = dict(row)
+        data = payload.model_dump(exclude_none=True)
+
+        term = normalize_text(data["term"]) if "term" in data else cur["term"]
+        reading = normalize_text(data["reading"]) if "reading" in data else cur["reading"]
+        jlpt_level = normalize_text(data["jlpt_level"]).upper() if "jlpt_level" in data else cur["jlpt_level"]
+        pos = normalize_text(data["pos"]) if "pos" in data else cur["pos"]
+        meaning_zh = normalize_text(data["meaning_zh"]) if "meaning_zh" in data else cur["meaning_zh"]
+        meaning_en = normalize_text(data["meaning_en"]) if "meaning_en" in data else cur["meaning_en"]
+        explanation = data["explanation"].strip() if "explanation" in data else cur["explanation"]
+        examples_json = (
+            json.dumps(_normalize_examples(data["examples"]), ensure_ascii=False)
+            if "examples" in data
+            else cur["examples_json"]
+        )
+        tags_json = (
+            json.dumps([normalize_text(t) for t in data["tags"] if normalize_text(t)], ensure_ascii=False)
+            if "tags" in data
+            else cur["tags_json"]
+        )
+        extra_json = (
+            json.dumps(data["extra"], ensure_ascii=False)
+            if "extra" in data
+            else cur["extra_json"]
+        )
+        personal_note = data["personal_note"].strip() if "personal_note" in data else cur["personal_note"]
+
+        status = data.get("status", cur["status"])
+        proficiency = float(cur["proficiency_score"] or 0.0)
+        stability = float(cur["fsrs_stability"] or 0.0)
+        mastered_at = cur["mastered_at"]
+        next_review_at = cur["next_review_at"]
+
+        if "status" in data and status != cur["status"]:
+            if status == "mastered":
+                stability = max(stability, 30.0)
+                proficiency = max(proficiency, 90.0)
+                mastered_at = now
+            elif status in ("inbox", "learning"):
+                mastered_at = None
+                next_review_at = now
+                if cur["status"] == "mastered":
+                    proficiency = min(proficiency, 35.0)
+            elif status == "unseen":
+                mastered_at = None
+                next_review_at = None
+                proficiency = 0.0
+
+        conn.execute(
+            """
+            UPDATE knowledge_items
+            SET term = ?, reading = ?, jlpt_level = ?, pos = ?,
+                meaning_zh = ?, meaning_en = ?, explanation = ?,
+                examples_json = ?, tags_json = ?, extra_json = ?,
+                personal_note = ?, status = ?, proficiency_score = ?,
+                fsrs_stability = ?, mastered_at = ?, next_review_at = ?,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                term,
+                reading,
+                jlpt_level,
+                pos,
+                meaning_zh,
+                meaning_en,
+                explanation,
+                examples_json,
+                tags_json,
+                extra_json,
+                personal_note,
+                status,
+                proficiency,
+                stability,
+                mastered_at,
+                next_review_at,
+                now,
+                item_id,
+            ),
+        )
+        updated = conn.execute("SELECT * FROM knowledge_items WHERE id = ?", (item_id,)).fetchone()
+        return serialize_item(updated)
+
+
+def update_knowledge_status(
+    item_id: int, payload: StatusUpdateRequest, db_path: Path | None = None
+) -> dict[str, Any] | None:
+    now = utc_now_iso()
+    with db_session(db_path) as conn:
+        row = conn.execute("SELECT * FROM knowledge_items WHERE id = ?", (item_id,)).fetchone()
+        if not row:
+            return None
+        cur = dict(row)
+        prev_status = cur["status"]
+        new_status = payload.status or prev_status
+        note = cur["personal_note"]
+        if payload.personal_note is not None:
+            if payload.append_note and note and payload.personal_note.strip():
+                if payload.personal_note.strip() not in note:
+                    note = f"{note}\n{payload.personal_note.strip()}"
+            else:
+                note = payload.personal_note.strip()
+
+        stability = float(cur["fsrs_stability"] or 0.0)
+        proficiency = float(cur["proficiency_score"] or 0.0)
+        mastered_at = cur["mastered_at"]
+        next_review_at = cur["next_review_at"]
+        streak = int(cur["streak"] or 0)
+
+        if new_status != prev_status:
+            if new_status == "mastered":
+                stability = max(stability, 30.0)
+                proficiency = max(proficiency, 90.0)
+                mastered_at = now
+            elif new_status in ("inbox", "learning"):
+                mastered_at = None
+                next_review_at = now
+                if prev_status == "mastered":
+                    streak = 0
+                    proficiency = min(proficiency, 35.0)
+                    stability = min(stability, 2.0)
+            elif new_status == "unseen":
+                mastered_at = None
+                next_review_at = None
+                proficiency = 0.0
+                stability = 0.0
+
+            conn.execute(
+                """
+                INSERT INTO review_logs (
+                    item_id, source, rating, is_correct, recall_depth,
+                    prev_status, new_status, prev_stability, new_stability,
+                    prev_proficiency, new_proficiency, note, reviewed_at
+                ) VALUES (?, 'manual', ?, ?, 'recognition', ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    item_id,
+                    4 if new_status == "mastered" else 1,
+                    1 if new_status == "mastered" else 0,
+                    prev_status,
+                    new_status,
+                    float(cur["fsrs_stability"] or 0.0),
+                    stability,
+                    float(cur["proficiency_score"] or 0.0),
+                    proficiency,
+                    f"手动调整状态 {prev_status} -> {new_status}",
+                    now,
+                ),
+            )
+
+        conn.execute(
+            """
+            UPDATE knowledge_items
+            SET status = ?, personal_note = ?, fsrs_stability = ?,
+                proficiency_score = ?, mastered_at = ?, next_review_at = ?,
+                streak = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (new_status, note, stability, proficiency, mastered_at, next_review_at, streak, now, item_id),
+        )
+        updated = conn.execute("SELECT * FROM knowledge_items WHERE id = ?", (item_id,)).fetchone()
+        return serialize_item(updated)
+
+
+def record_quick_review(
+    item_id: int, payload: QuickReviewRequest, db_path: Path | None = None
+) -> dict[str, Any] | None:
+    cfg = get_mastery_settings(db_path)
+    now_dt = datetime.now(timezone.utc)
+    now = now_dt.replace(microsecond=0).isoformat()
+
+    with db_session(db_path) as conn:
+        row = conn.execute("SELECT * FROM knowledge_items WHERE id = ?", (item_id,)).fetchone()
+        if not row:
+            return None
+        outcome = apply_review(dict(row), rating=payload.rating, recall_depth=payload.recall_depth, now=now_dt, settings=cfg)
+        _persist_mastery_outcome(
+            conn,
+            item_id=item_id,
+            outcome=outcome,
+            rating=payload.rating,
+            recall_depth=payload.recall_depth,
+            source=payload.source,
+            exam_id=None,
+            question_id=None,
+            note=payload.note or outcome.reason,
+            now=now,
+        )
+        updated = conn.execute("SELECT * FROM knowledge_items WHERE id = ?", (item_id,)).fetchone()
+        return {
+            "item": serialize_item(updated),
+            "transition": {
+                "event": outcome.transition_event,
+                "prev_status": outcome.prev_status,
+                "new_status": outcome.new_status,
+                "prev_proficiency": outcome.prev_proficiency,
+                "new_proficiency": outcome.new_proficiency,
+                "new_stability_days": outcome.new_stability,
+                "next_review_at": outcome.next_review_at,
+                "reason": outcome.reason,
+            },
+        }
+
+
+def _persist_mastery_outcome(
+    conn: Any,
+    *,
+    item_id: int,
+    outcome: Any,
+    rating: int,
+    recall_depth: str,
+    source: str,
+    exam_id: int | None,
+    question_id: int | None,
+    note: str,
+    now: str,
+) -> None:
+    conn.execute(
+        """
+        UPDATE knowledge_items
+        SET status = ?, proficiency_score = ?, fsrs_stability = ?, fsrs_difficulty = ?,
+            fsrs_state = ?, review_count = ?, correct_count = ?, wrong_count = ?,
+            lapse_count = ?, streak = ?, active_recall_correct = ?,
+            distinct_correct_days = ?, correct_dates_json = ?,
+            last_reviewed_at = ?, next_review_at = ?, mastered_at = ?, updated_at = ?
+        WHERE id = ?
+        """,
+        (
+            outcome.new_status,
+            outcome.new_proficiency,
+            outcome.new_stability,
+            outcome.new_difficulty,
+            outcome.new_fsrs_state,
+            outcome.review_count,
+            outcome.correct_count,
+            outcome.wrong_count,
+            outcome.lapse_count,
+            outcome.streak,
+            outcome.active_recall_correct,
+            outcome.distinct_correct_days,
+            json.dumps(outcome.correct_dates),
+            now,
+            outcome.next_review_at,
+            outcome.mastered_at,
+            now,
+            item_id,
+        ),
+    )
+    conn.execute(
+        """
+        INSERT INTO review_logs (
+            item_id, exam_id, question_id, source, rating, is_correct, recall_depth,
+            prev_status, new_status, prev_stability, new_stability,
+            prev_proficiency, new_proficiency, note, reviewed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            item_id,
+            exam_id,
+            question_id,
+            source,
+            rating,
+            1 if rating >= 2 else 0,
+            recall_depth,
+            outcome.prev_status,
+            outcome.new_status,
+            outcome.prev_stability,
+            outcome.new_stability,
+            outcome.prev_proficiency,
+            outcome.new_proficiency,
+            note,
+            now,
+        ),
+    )
+
+
+def get_review_candidates(
+    *,
+    limit: int = 20,
+    jlpt_levels: list[str] | None = None,
+    item_types: list[str] | None = None,
+    focus_mode: str = "balanced",
+    include_mastered_spot_check: bool = True,
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    cfg = get_mastery_settings(db_path)
+    limit = max(1, min(100, int(limit)))
+    now = utc_now_iso()
+
+    filters: list[str] = []
+    filter_params: list[Any] = []
+    if jlpt_levels:
+        lvls = [l.upper() for l in jlpt_levels if l]
+        if lvls:
+            filters.append(f"jlpt_level IN ({','.join(['?'] * len(lvls))})")
+            filter_params.extend(lvls)
+
+    effective_types = list(item_types or [])
+    if focus_mode == "verb_drill" and not effective_types:
+        effective_types = ["verb"]
+    elif focus_mode == "grammar_drill" and not effective_types:
+        effective_types = ["grammar", "nuance", "expression"]
+
+    if effective_types:
+        filters.append(f"item_type IN ({','.join(['?'] * len(effective_types))})")
+        filter_params.extend(effective_types)
+
+    extra_where = (" AND " + " AND ".join(filters)) if filters else ""
+
+    spot_ratio = float(cfg.get("mastered_spot_check_ratio", 0.10))
+    spot_quota = max(1, round(limit * spot_ratio)) if (include_mastered_spot_check and spot_ratio > 0 and limit >= 5) else 0
+    active_quota = limit - spot_quota
+
+    selected: list[dict[str, Any]] = []
+    selected_ids: set[int] = set()
+
+    def _add_rows(rows: list[Any], reason: str, cap: int) -> None:
+        for r in rows:
+            if len(selected) >= cap:
+                break
+            rid = r["id"]
+            if rid in selected_ids:
+                continue
+            selected_ids.add(rid)
+            it = serialize_item(r)
+            it["selection_reason"] = reason
+            selected.append(it)
+
+    with db_session(db_path) as conn:
+        # Bucket 1: Lapsed / high-error learning items
+        weak_rows = conn.execute(
+            f"""
+            SELECT * FROM knowledge_items
+            WHERE status IN ('learning', 'reviewing') AND (lapse_count > 0 OR wrong_count > correct_count) {extra_where}
+            ORDER BY lapse_count DESC, wrong_count DESC, proficiency_score ASC, updated_at DESC
+            LIMIT ?
+            """,
+            filter_params + [limit],
+        ).fetchall()
+
+        # Bucket 2: Due for FSRS review
+        due_rows = conn.execute(
+            f"""
+            SELECT * FROM knowledge_items
+            WHERE status IN ('learning', 'reviewing', 'familiar')
+              AND (next_review_at IS NULL OR next_review_at <= ?) {extra_where}
+            ORDER BY CASE WHEN next_review_at IS NULL THEN 0 ELSE 1 END, next_review_at ASC, proficiency_score ASC
+            LIMIT ?
+            """,
+            [now] + filter_params + [limit],
+        ).fetchall()
+
+        # Bucket 3: Newly ingested inbox items
+        inbox_rows = conn.execute(
+            f"""
+            SELECT * FROM knowledge_items
+            WHERE status = 'inbox' {extra_where}
+            ORDER BY encounter_count DESC, created_at DESC
+            LIMIT ?
+            """,
+            filter_params + [limit],
+        ).fetchall()
+
+        # Bucket 4: Other active items not yet mastered
+        active_rows = conn.execute(
+            f"""
+            SELECT * FROM knowledge_items
+            WHERE status IN ('learning', 'reviewing', 'familiar') {extra_where}
+            ORDER BY proficiency_score ASC, CASE WHEN last_reviewed_at IS NULL THEN 0 ELSE 1 END, last_reviewed_at ASC
+            LIMIT ?
+            """,
+            filter_params + [limit],
+        ).fetchall()
+
+        if focus_mode == "weak_first":
+            _add_rows(weak_rows, "易忘/错题重点回炉", active_quota)
+            _add_rows(due_rows, "到达 FSRS 遗忘临界复习点", active_quota)
+            _add_rows(inbox_rows, "新采集待首轮巩固", active_quota)
+            _add_rows(active_rows, "活跃巩固队列", active_quota)
+        elif focus_mode == "new_first":
+            _add_rows(inbox_rows, "新采集待首轮巩固", active_quota)
+            _add_rows(weak_rows, "易忘/错题重点回炉", active_quota)
+            _add_rows(due_rows, "到达 FSRS 遗忘临界复习点", active_quota)
+            _add_rows(active_rows, "活跃巩固队列", active_quota)
+        elif focus_mode == "due_first":
+            _add_rows(due_rows, "到达 FSRS 遗忘临界复习点", active_quota)
+            _add_rows(weak_rows, "易忘/错题重点回炉", active_quota)
+            _add_rows(inbox_rows, "新采集待首轮巩固", active_quota)
+            _add_rows(active_rows, "活跃巩固队列", active_quota)
+        else:
+            # Balanced mix: up to 35% weak, 35% due, 30% inbox, then fill remaining
+            _add_rows(weak_rows, "易忘/错题重点回炉", min(active_quota, max(2, int(active_quota * 0.35))))
+            _add_rows(due_rows, "到达 FSRS 遗忘临界复习点", min(active_quota, len(selected) + max(2, int(active_quota * 0.40))))
+            _add_rows(inbox_rows, "新采集待首轮巩固", min(active_quota, len(selected) + max(2, int(active_quota * 0.35))))
+            _add_rows(due_rows, "到达 FSRS 遗忘临界复习点", active_quota)
+            _add_rows(inbox_rows, "新采集待首轮巩固", active_quota)
+            _add_rows(active_rows, "活跃巩固队列", active_quota)
+
+        # Bucket 5: Spot-check mastered items (oldest reviewed first)
+        if spot_quota > 0 and len(selected) < limit:
+            mastered_rows = conn.execute(
+                f"""
+                SELECT * FROM knowledge_items
+                WHERE status = 'mastered' {extra_where}
+                ORDER BY CASE WHEN last_reviewed_at IS NULL THEN 0 ELSE 1 END, last_reviewed_at ASC, fsrs_stability ASC
+                LIMIT ?
+                """,
+                filter_params + [spot_quota + 3],
+            ).fetchall()
+            _add_rows(mastered_rows, "已学会防遗忘抽检", limit)
+
+        # Fallback if user filtered to a level with only unseen seed items
+        if len(selected) < limit:
+            seed_rows = conn.execute(
+                f"""
+                SELECT * FROM knowledge_items
+                WHERE status = 'unseen' {extra_where}
+                ORDER BY CASE jlpt_level WHEN 'N5' THEN 1 WHEN 'N4' THEN 2 WHEN 'N3' THEN 3 WHEN 'N2' THEN 4 WHEN 'N1' THEN 5 ELSE 6 END, id ASC
+                LIMIT ?
+                """,
+                filter_params + [limit - len(selected)],
+            ).fetchall()
+            _add_rows(seed_rows, "N5-N1 基座新知识探索", limit)
+
+    return {
+        "focus_mode": focus_mode,
+        "count": len(selected),
+        "graduation_rules": {
+            "streak": cfg["graduation_streak"],
+            "distinct_days": cfg["graduation_distinct_days"],
+            "stability_days": cfg["graduation_stability_days"],
+            "min_accuracy": cfg["graduation_min_accuracy"],
+        },
+        "candidates": selected,
+    }
+
+
+def create_exam(payload: ExamCreateRequest, db_path: Path | None = None) -> dict[str, Any]:
+    now = utc_now_iso()
+    with db_session(db_path) as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO exams (
+                title, description, source_ai, mode, status, total_questions, created_at
+            ) VALUES (?, ?, ?, ?, 'open', ?, ?)
+            """,
+            (
+                payload.title.strip(),
+                payload.description.strip(),
+                payload.source_ai.strip() or "external_ai",
+                payload.mode.strip() or "mixed",
+                len(payload.questions),
+                now,
+            ),
+        )
+        exam_id = cur.lastrowid
+
+        for idx, q in enumerate(payload.questions, start=1):
+            depth = q.recall_depth or (
+                "production" if q.question_type in PRODUCTION_QUESTION_TYPES else "recognition"
+            )
+            conn.execute(
+                """
+                INSERT INTO exam_questions (
+                    exam_id, order_no, question_type, recall_depth,
+                    prompt, context_ja, options_json, correct_answer,
+                    acceptable_answers_json, explanation, knowledge_item_ids_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    exam_id,
+                    idx,
+                    q.question_type,
+                    depth,
+                    q.prompt.strip(),
+                    q.context_ja.strip(),
+                    json.dumps(q.options, ensure_ascii=False),
+                    q.correct_answer.strip(),
+                    json.dumps(q.acceptable_answers, ensure_ascii=False),
+                    q.explanation.strip(),
+                    json.dumps([int(i) for i in q.knowledge_item_ids]),
+                ),
+            )
+
+    detail = get_exam_detail(exam_id, db_path=db_path)
+    assert detail is not None
+    return detail
+
+
+def list_exams(limit: int = 30, db_path: Path | None = None) -> list[dict[str, Any]]:
+    with db_session(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM exams ORDER BY created_at DESC, id DESC LIMIT ?",
+            (max(1, min(100, limit)),),
+        ).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        try:
+            d["summary"] = json.loads(d.pop("summary_json", "{}") or "{}")
+        except Exception:
+            d["summary"] = {}
+        d["web_url"] = f"{PUBLIC_URL}/#exam/{d['id']}"
+        out.append(d)
+    return out
+
+
+def get_exam_detail(exam_id: int, db_path: Path | None = None) -> dict[str, Any] | None:
+    with db_session(db_path) as conn:
+        erow = conn.execute("SELECT * FROM exams WHERE id = ?", (exam_id,)).fetchone()
+        if not erow:
+            return None
+        exam = dict(erow)
+        try:
+            exam["summary"] = json.loads(exam.pop("summary_json", "{}") or "{}")
+        except Exception:
+            exam["summary"] = {}
+        exam["web_url"] = f"{PUBLIC_URL}/#exam/{exam['id']}"
+
+        qrows = conn.execute(
+            "SELECT * FROM exam_questions WHERE exam_id = ? ORDER BY order_no ASC",
+            (exam_id,),
+        ).fetchall()
+
+        all_item_ids: set[int] = set()
+        questions: list[dict[str, Any]] = []
+        for qr in qrows:
+            qd = dict(qr)
+            qd["options"] = json.loads(qd.pop("options_json", "[]") or "[]")
+            qd["acceptable_answers"] = json.loads(qd.pop("acceptable_answers_json", "[]") or "[]")
+            qd["knowledge_item_ids"] = json.loads(qd.pop("knowledge_item_ids_json", "[]") or "[]")
+            qd["is_correct"] = None if qd["is_correct"] is None else bool(qd["is_correct"])
+            all_item_ids.update(qd["knowledge_item_ids"])
+            questions.append(qd)
+
+        item_map: dict[int, dict[str, Any]] = {}
+        if all_item_ids:
+            placeholders = ",".join(["?"] * len(all_item_ids))
+            irows = conn.execute(
+                f"SELECT id, term, reading, item_type, jlpt_level, meaning_zh, status, proficiency_score FROM knowledge_items WHERE id IN ({placeholders})",
+                list(all_item_ids),
+            ).fetchall()
+            for ir in irows:
+                item_map[ir["id"]] = dict(ir)
+
+        for qd in questions:
+            qd["linked_items"] = [item_map[i] for i in qd["knowledge_item_ids"] if i in item_map]
+
+        exam["questions"] = questions
+        return exam
+
+
+def _check_objective_match(user_answer: str, correct_answer: str, acceptable: list[str], options: list[str]) -> bool:
+    ua = normalize_answer_str(user_answer)
+    if not ua:
+        return False
+    targets = [correct_answer] + list(acceptable or [])
+    # Allow matching choice letter ("A"/"1") or full option text
+    if options and correct_answer:
+        for idx, opt in enumerate(options):
+            letter = chr(ord("A") + idx)
+            if normalize_answer_str(opt) == normalize_answer_str(correct_answer):
+                targets.extend([letter, str(idx + 1), f"{letter}.{opt}", f"{letter}. {opt}"])
+            elif normalize_answer_str(correct_answer) in (letter.lower(), str(idx + 1)):
+                targets.append(opt)
+    norm_targets = {normalize_answer_str(t) for t in targets if normalize_answer_str(t)}
+    if ua in norm_targets:
+        return True
+    # Also accept hiragana equivalent for reading questions
+    if katakana_to_hiragana(ua) in {katakana_to_hiragana(t) for t in norm_targets}:
+        return True
+    return False
+
+
+def submit_web_exam(
+    exam_id: int, payload: WebExamSubmitRequest, db_path: Path | None = None
+) -> dict[str, Any] | None:
+    cfg = get_mastery_settings(db_path)
+    now_dt = datetime.now(timezone.utc)
+    now = now_dt.replace(microsecond=0).isoformat()
+    answer_map = {a.question_id: a for a in payload.answers}
+
+    transitions: list[dict[str, Any]] = []
+    pending_subjective: list[int] = []
+
+    with db_session(db_path) as conn:
+        erow = conn.execute("SELECT * FROM exams WHERE id = ?", (exam_id,)).fetchone()
+        if not erow:
+            return None
+        qrows = conn.execute(
+            "SELECT * FROM exam_questions WHERE exam_id = ? ORDER BY order_no ASC",
+            (exam_id,),
+        ).fetchall()
+
+        graded_count = 0
+        correct_count = 0
+
+        for qr in qrows:
+            qd = dict(qr)
+            qid = qd["id"]
+            ans_obj = answer_map.get(qid)
+            user_answer = (ans_obj.user_answer if ans_obj else (qd["user_answer"] or "")).strip()
+            self_rating = ans_obj.self_rating if ans_obj else None
+
+            options = json.loads(qd["options_json"] or "[]")
+            acceptable = json.loads(qd["acceptable_answers_json"] or "[]")
+            linked_ids = json.loads(qd["knowledge_item_ids_json"] or "[]")
+
+            can_auto_grade = (
+                qd["question_type"] in OBJECTIVE_QUESTION_TYPES
+                and bool((qd["correct_answer"] or "").strip())
+            )
+
+            if can_auto_grade:
+                is_ok = _check_objective_match(user_answer, qd["correct_answer"], acceptable, options)
+                rating = 3 if is_ok else 1
+                score = 1.0 if is_ok else 0.0
+                feedback = "系统自动判分：回答正确" if is_ok else f"系统自动判分：参考答案「{qd['correct_answer']}」"
+                graded_by = "system_auto"
+            elif self_rating is not None:
+                rating = int(self_rating)
+                is_ok = rating >= 2
+                score = {1: 0.0, 2: 0.6, 3: 0.9, 4: 1.0}[rating]
+                feedback = f"Web 自评完成（评级 {rating}/4）"
+                graded_by = "self_review"
+            else:
+                # Save user answer and wait for AI grading
+                conn.execute(
+                    "UPDATE exam_questions SET user_answer = ? WHERE id = ?",
+                    (user_answer, qid),
+                )
+                pending_subjective.append(qd["order_no"])
+                continue
+
+            already_graded = qd["graded_at"] is not None
+            conn.execute(
+                """
+                UPDATE exam_questions
+                SET user_answer = ?, is_correct = ?, score = ?, rating = ?,
+                    ai_feedback = ?, graded_by = ?, graded_at = ?
+                WHERE id = ?
+                """,
+                (user_answer, 1 if is_ok else 0, score, rating, feedback, graded_by, now, qid),
+            )
+            graded_count += 1
+            if is_ok:
+                correct_count += 1
+
+            # Avoid double-counting FSRS if resubmitted after already graded
+            if not already_graded:
+                for item_id in linked_ids:
+                    irow = conn.execute("SELECT * FROM knowledge_items WHERE id = ?", (item_id,)).fetchone()
+                    if not irow:
+                        continue
+                    outcome = apply_review(
+                        dict(irow),
+                        rating=rating,
+                        recall_depth=qd["recall_depth"],
+                        now=now_dt,
+                        settings=cfg,
+                    )
+                    _persist_mastery_outcome(
+                        conn,
+                        item_id=item_id,
+                        outcome=outcome,
+                        rating=rating,
+                        recall_depth=qd["recall_depth"],
+                        source="exam",
+                        exam_id=exam_id,
+                        question_id=qid,
+                        note=f"考卷 #{exam_id} 第{qd['order_no']}题：{outcome.reason}",
+                        now=now,
+                    )
+                    transitions.append(
+                        {
+                            "item_id": item_id,
+                            "term": irow["term"],
+                            "reading": irow["reading"],
+                            "event": outcome.transition_event,
+                            "prev_status": outcome.prev_status,
+                            "new_status": outcome.new_status,
+                            "new_proficiency": outcome.new_proficiency,
+                            "new_stability_days": outcome.new_stability,
+                            "next_review_at": outcome.next_review_at,
+                            "reason": outcome.reason,
+                        }
+                    )
+
+        exam_status = "submitted_pending_ai" if pending_subjective else "graded"
+        score_pct = round(100.0 * correct_count / max(1, graded_count), 1) if graded_count > 0 else None
+        summary = _build_grading_summary(transitions, pending_subjective)
+
+        conn.execute(
+            """
+            UPDATE exams
+            SET status = ?, correct_questions = ?, score_percent = ?,
+                summary_json = ?, submitted_at = ?, graded_at = ?
+            WHERE id = ?
+            """,
+            (
+                exam_status,
+                correct_count,
+                score_pct,
+                json.dumps(summary, ensure_ascii=False),
+                now,
+                None if pending_subjective else now,
+                exam_id,
+            ),
+        )
+
+    detail = get_exam_detail(exam_id, db_path=db_path)
+    assert detail is not None
+    detail["mastery_transitions"] = transitions
+    return detail
+
+
+def submit_exam_grading(
+    exam_id: int, payload: ExamGradingRequest, db_path: Path | None = None
+) -> dict[str, Any] | None:
+    cfg = get_mastery_settings(db_path)
+    now_dt = datetime.now(timezone.utc)
+    now = now_dt.replace(microsecond=0).isoformat()
+
+    transitions: list[dict[str, Any]] = []
+    with db_session(db_path) as conn:
+        erow = conn.execute("SELECT * FROM exams WHERE id = ?", (exam_id,)).fetchone()
+        if not erow:
+            return None
+        qrows = conn.execute(
+            "SELECT * FROM exam_questions WHERE exam_id = ? ORDER BY order_no ASC",
+            (exam_id,),
+        ).fetchall()
+        by_id = {r["id"]: dict(r) for r in qrows}
+        by_order = {r["order_no"]: dict(r) for r in qrows}
+
+        for res in payload.results:
+            qd = None
+            if res.question_id is not None and res.question_id in by_id:
+                qd = by_id[res.question_id]
+            elif res.order_no is not None and res.order_no in by_order:
+                qd = by_order[res.order_no]
+            if not qd:
+                continue
+
+            qid = qd["id"]
+            already_graded = qd["graded_at"] is not None
+            rating = res.rating if res.rating is not None else (3 if res.is_correct else 1)
+            score = res.score if res.score is not None else (1.0 if res.is_correct else 0.0)
+            user_answer = res.user_answer if res.user_answer != "" else (qd["user_answer"] or "")
+
+            conn.execute(
+                """
+                UPDATE exam_questions
+                SET user_answer = ?, is_correct = ?, score = ?, rating = ?,
+                    ai_feedback = ?, mistake_reason = ?, graded_by = ?, graded_at = ?
+                WHERE id = ?
+                """,
+                (
+                    user_answer,
+                    1 if res.is_correct else 0,
+                    score,
+                    rating,
+                    res.ai_feedback.strip(),
+                    res.mistake_reason.strip(),
+                    payload.graded_by,
+                    now,
+                    qid,
+                ),
+            )
+
+            if not already_graded:
+                linked_ids = json.loads(qd["knowledge_item_ids_json"] or "[]")
+                for item_id in linked_ids:
+                    irow = conn.execute("SELECT * FROM knowledge_items WHERE id = ?", (item_id,)).fetchone()
+                    if not irow:
+                        continue
+                    outcome = apply_review(
+                        dict(irow),
+                        rating=rating,
+                        recall_depth=qd["recall_depth"],
+                        now=now_dt,
+                        settings=cfg,
+                    )
+                    note_txt = f"AI({payload.graded_by}) 批改考卷 #{exam_id} 第{qd['order_no']}题"
+                    if res.mistake_reason.strip():
+                        note_txt += f" | 错因：{res.mistake_reason.strip()}"
+                    _persist_mastery_outcome(
+                        conn,
+                        item_id=item_id,
+                        outcome=outcome,
+                        rating=rating,
+                        recall_depth=qd["recall_depth"],
+                        source="ai_chat",
+                        exam_id=exam_id,
+                        question_id=qid,
+                        note=note_txt,
+                        now=now,
+                    )
+                    transitions.append(
+                        {
+                            "item_id": item_id,
+                            "term": irow["term"],
+                            "reading": irow["reading"],
+                            "event": outcome.transition_event,
+                            "prev_status": outcome.prev_status,
+                            "new_status": outcome.new_status,
+                            "new_proficiency": outcome.new_proficiency,
+                            "new_stability_days": outcome.new_stability,
+                            "next_review_at": outcome.next_review_at,
+                            "reason": outcome.reason,
+                        }
+                    )
+
+        # Recompute overall exam stats
+        refreshed = conn.execute(
+            "SELECT order_no, is_correct, score, graded_at FROM exam_questions WHERE exam_id = ?",
+            (exam_id,),
+        ).fetchall()
+        ungraded = [r["order_no"] for r in refreshed if r["graded_at"] is None]
+        correct_total = sum(1 for r in refreshed if r["is_correct"] == 1)
+        graded_total = sum(1 for r in refreshed if r["graded_at"] is not None)
+        score_sum = sum(float(r["score"] or 0.0) for r in refreshed if r["graded_at"] is not None)
+        score_pct = round(100.0 * score_sum / max(1, graded_total), 1) if graded_total else None
+
+        existing_summary = {}
+        try:
+            existing_summary = json.loads(erow["summary_json"] or "{}")
+        except Exception:
+            pass
+        new_summary = _build_grading_summary(transitions, ungraded, merge_prev=existing_summary)
+
+        conn.execute(
+            """
+            UPDATE exams
+            SET status = ?, correct_questions = ?, score_percent = ?,
+                summary_json = ?, submitted_at = COALESCE(submitted_at, ?), graded_at = ?
+            WHERE id = ?
+            """,
+            (
+                "submitted_pending_ai" if ungraded else "graded",
+                correct_total,
+                score_pct,
+                json.dumps(new_summary, ensure_ascii=False),
+                now,
+                None if ungraded else now,
+                exam_id,
+            ),
+        )
+
+    detail = get_exam_detail(exam_id, db_path=db_path)
+    assert detail is not None
+    detail["mastery_transitions"] = transitions
+    return detail
+
+
+def _build_grading_summary(
+    transitions: list[dict[str, Any]],
+    pending_order_nos: list[int],
+    merge_prev: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    prev = merge_prev or {}
+    graduated = list(prev.get("graduated", []))
+    upgraded = list(prev.get("upgraded", []))
+    lapsed = list(prev.get("lapsed", []))
+
+    for t in transitions:
+        label = f"{t['term']}（{t['reading']}）" if t.get("reading") and t["reading"] != t["term"] else t["term"]
+        if t["event"] == "graduated":
+            graduated.append({"item_id": t["item_id"], "label": label, "reason": t["reason"]})
+        elif t["event"] == "upgraded":
+            upgraded.append(
+                {
+                    "item_id": t["item_id"],
+                    "label": label,
+                    "from": t["prev_status"],
+                    "to": t["new_status"],
+                    "reason": t["reason"],
+                }
+            )
+        elif t["event"] in ("lapsed", "reset"):
+            lapsed.append(
+                {
+                    "item_id": t["item_id"],
+                    "label": label,
+                    "from": t["prev_status"],
+                    "to": t["new_status"],
+                    "reason": t["reason"],
+                }
+            )
+
+    return {
+        "graduated": graduated,
+        "upgraded": upgraded,
+        "lapsed": lapsed,
+        "pending_subjective_order_nos": pending_order_nos,
+    }
+
+
+def list_captures(limit: int = 30, db_path: Path | None = None) -> list[dict[str, Any]]:
+    with db_session(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM captures ORDER BY created_at DESC, id DESC LIMIT ?",
+            (max(1, min(100, limit)),),
+        ).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["extracted_item_ids"] = json.loads(d.pop("extracted_item_ids_json", "[]") or "[]")
+        d["ingest_receipt"] = json.loads(d.pop("ingest_receipt_json", "{}") or "{}")
+        out.append(d)
+    return out
+
+
+def get_learning_dashboard(db_path: Path | None = None) -> dict[str, Any]:
+    now = utc_now_iso()
+    today_prefix = now[:10]
+    cfg = get_mastery_settings(db_path)
+
+    with db_session(db_path) as conn:
+        total_items = conn.execute("SELECT COUNT(*) FROM knowledge_items").fetchone()[0]
+        status_rows = conn.execute(
+            "SELECT status, COUNT(*) as cnt FROM knowledge_items GROUP BY status"
+        ).fetchall()
+        status_counts = {r["status"]: r["cnt"] for r in status_rows}
+
+        type_rows = conn.execute(
+            """
+            SELECT item_type,
+                   COUNT(*) as total,
+                   SUM(CASE WHEN status != 'unseen' THEN 1 ELSE 0 END) as active,
+                   SUM(CASE WHEN status = 'mastered' THEN 1 ELSE 0 END) as mastered
+            FROM knowledge_items
+            GROUP BY item_type
+            ORDER BY active DESC, total DESC
+            """
+        ).fetchall()
+
+        level_rows = conn.execute(
+            """
+            SELECT CASE WHEN jlpt_level = '' THEN 'CUSTOM' ELSE jlpt_level END as lvl,
+                   COUNT(*) as total,
+                   SUM(CASE WHEN status != 'unseen' THEN 1 ELSE 0 END) as active,
+                   SUM(CASE WHEN status = 'mastered' THEN 1 ELSE 0 END) as mastered,
+                   SUM(CASE WHEN status IN ('inbox', 'learning', 'reviewing', 'familiar') THEN 1 ELSE 0 END) as in_progress
+            FROM knowledge_items
+            GROUP BY lvl
+            """
+        ).fetchall()
+        level_order = {"N5": 1, "N4": 2, "N3": 3, "N2": 4, "N1": 5, "CUSTOM": 6}
+        level_breakdown = sorted([dict(r) for r in level_rows], key=lambda x: level_order.get(x["lvl"], 99))
+
+        due_today = conn.execute(
+            """
+            SELECT COUNT(*) FROM knowledge_items
+            WHERE status IN ('inbox', 'learning', 'reviewing', 'familiar')
+              AND (next_review_at IS NULL OR next_review_at <= ?)
+            """,
+            (now,),
+        ).fetchone()[0]
+
+        reviews_today = conn.execute(
+            "SELECT COUNT(*) FROM review_logs WHERE reviewed_at LIKE ?",
+            (f"{today_prefix}%",),
+        ).fetchone()[0]
+
+        weak_rows = conn.execute(
+            """
+            SELECT * FROM knowledge_items
+            WHERE status IN ('learning', 'reviewing', 'inbox')
+            ORDER BY lapse_count DESC, wrong_count DESC, proficiency_score ASC, encounter_count DESC
+            LIMIT 12
+            """
+        ).fetchall()
+
+        recent_grad = conn.execute(
+            """
+            SELECT * FROM knowledge_items
+            WHERE status = 'mastered' AND mastered_at IS NOT NULL
+            ORDER BY mastered_at DESC
+            LIMIT 10
+            """
+        ).fetchall()
+
+        recent_exams = conn.execute(
+            "SELECT id, title, source_ai, mode, status, total_questions, correct_questions, score_percent, created_at FROM exams ORDER BY created_at DESC LIMIT 8"
+        ).fetchall()
+
+        pending_exams = conn.execute(
+            "SELECT COUNT(*) FROM exams WHERE status IN ('open', 'submitted_pending_ai')"
+        ).fetchone()[0]
+
+        captures_count = conn.execute("SELECT COUNT(*) FROM captures").fetchone()[0]
+
+    active_total = total_items - status_counts.get("unseen", 0)
+    mastered_total = status_counts.get("mastered", 0)
+
+    return {
+        "totals": {
+            "all_knowledge": total_items,
+            "active_learning_pool": active_total,
+            "mastered": mastered_total,
+            "in_progress": active_total - mastered_total,
+            "inbox": status_counts.get("inbox", 0),
+            "due_today": due_today,
+            "reviews_today": reviews_today,
+            "pending_exams": pending_exams,
+            "captures_total": captures_count,
+        },
+        "status_counts": status_counts,
+        "level_breakdown": level_breakdown,
+        "type_breakdown": [dict(r) for r in type_rows],
+        "weak_items": [serialize_item(r) for r in weak_rows],
+        "recently_graduated": [serialize_item(r) for r in recent_grad],
+        "recent_exams": [dict(r) for r in recent_exams],
+        "mastery_settings": cfg,
+    }

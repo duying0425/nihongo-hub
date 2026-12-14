@@ -1,0 +1,17 @@
+services:
+  nihongo-hub:
+    build: .
+    image: nihongo-hub:latest
+    container_name: nihongo-hub
+    restart: unless-stopped
+    ports:
+      - "${NIHONGO_PORT:-8765}:8765"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - NIHONGO_HOST=0.0.0.0
+      - NIHONGO_PORT=8765
+      - NIHONGO_DB_PATH=/app/data/nihongo_hub.db
+    volumes:
+      - ./data:/app/data

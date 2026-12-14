@@ -1,0 +1,13 @@
+.git
+.gitignore
+.pytest_cache
+__pycache__
+*.pyc
+.venv
+.env
+data/*.db
+data/*.db-*
+data/personal_seed.json
+tests
+start.bat
+start.ps1

@@ -1,0 +1,419 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Nihongo Hub · AI 协同日语学习与熟练度系统</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">語</div>
+        <div>
+          <div class="brand-title">Nihongo Hub</div>
+          <div class="brand-sub">N5–N1 · FSRS · Cross-AI MCP</div>
+        </div>
+      </div>
+
+      <nav class="nav" id="mainNav">
+        <button class="nav-item active" data-view="dashboard">
+          <span class="nav-icon">◈</span> 学习总览
+        </button>
+        <button class="nav-item" data-view="knowledge">
+          <span class="nav-icon">文</span> 知识库 <span class="nav-badge" id="navActiveCount">—</span>
+        </button>
+        <button class="nav-item" data-view="exams">
+          <span class="nav-icon">試</span> 每日考卷 <span class="nav-badge accent" id="navPendingExams">0</span>
+        </button>
+        <button class="nav-item" data-view="inbox">
+          <span class="nav-icon">拾</span> 采集箱与疑问本
+        </button>
+        <button class="nav-item" data-view="references">
+          <span class="nav-icon">表</span> 速查参考手册
+        </button>
+        <button class="nav-item" data-view="integrations">
+          <span class="nav-icon">⚡</span> 跨 AI 接入中心
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button class="btn btn-ghost btn-sm full-width" id="btnToggleTheme">🌓 切换浅色/深色</button>
+        <button class="btn btn-ghost btn-sm full-width" id="btnApiKey" title="如果开启了 API Key 鉴权可在此配置">🔑 API Key 配置</button>
+        <div class="status-pill" id="healthIndicator">● 服务检测中...</div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <div id="toast" class="toast hidden"></div>
+
+      <!-- VIEW 1: DASHBOARD -->
+      <section class="view active" id="view-dashboard">
+        <header class="page-header">
+          <div>
+            <p class="eyebrow">DAILY MASTERY OVERVIEW</p>
+            <h1>日语学习与记忆熟练度总览</h1>
+          </div>
+          <div class="header-actions">
+            <button class="btn btn-secondary" id="btnQuickAddModal">＋ 新增知识点</button>
+            <button class="btn btn-primary" id="btnQuickAutoExam">📝 一键生成今日巩固卷</button>
+          </div>
+        </header>
+
+        <div class="kpi-grid" id="dashboardKpis"></div>
+
+        <div class="two-col">
+          <div class="card">
+            <div class="card-head">
+              <h2>JLPT N5–N1 分级掌握进度</h2>
+              <span class="muted">点击任意级别直接浏览</span>
+            </div>
+            <div id="levelProgressList" class="level-list"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>教育学毕业规则 &amp; FSRS 参数</h2>
+              <button class="btn btn-sm btn-secondary" id="btnSaveSettings">保存规则</button>
+            </div>
+            <p class="hint">
+              参考 Anki FSRS-4.5 与 WaniKani 跨日间隔标准：需同时满足连续答对、跨越不同自然日、FSRS 稳定性与正确率门槛，才自动晋升为「已学会（mastered）」。
+            </p>
+            <div class="settings-grid" id="settingsForm"></div>
+          </div>
+        </div>
+
+        <div class="two-col">
+          <div class="card">
+            <div class="card-head">
+              <h2>薄弱与到期重点雷达（支持直接闪卡自测）</h2>
+              <button class="btn btn-sm btn-ghost" data-jump="knowledge">查看全部 →</button>
+            </div>
+            <div id="weakItemsList" class="stack-list"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>近期考卷与战绩</h2>
+              <button class="btn btn-sm btn-ghost" data-jump="exams">考卷中心 →</button>
+            </div>
+            <div id="recentExamsList" class="stack-list"></div>
+
+            <div class="divider"></div>
+            <div class="card-head" style="margin-top:12px;">
+              <h3>近期新毕业 / 已学会</h3>
+            </div>
+            <div id="recentGraduatedList" class="chip-wrap"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 2: KNOWLEDGE EXPLORER -->
+      <section class="view" id="view-knowledge">
+        <header class="page-header">
+          <div>
+            <p class="eyebrow">KNOWLEDGE REPOSITORY (N5–N1 + PERSONAL)</p>
+            <h1>全量日语知识库与熟练度管理</h1>
+          </div>
+          <div class="header-actions">
+            <button class="btn btn-primary" id="btnAddItemTop">＋ 新增知识点</button>
+          </div>
+        </header>
+
+        <div class="card filter-bar">
+          <input type="search" id="kbSearch" class="input search-input" placeholder="搜索日语汉字、假名、中文含义、标签或个人笔记..." />
+          <select id="kbType" class="select">
+            <option value="all">全部类型</option>
+            <option value="vocab">词汇 (vocab)</option>
+            <option value="verb">动词详解 (verb)</option>
+            <option value="grammar">语法文型 (grammar)</option>
+            <option value="expression">固定短语 (expression)</option>
+            <option value="nuance">近义词语感 (nuance)</option>
+            <option value="keigo">敬语三态 (keigo)</option>
+            <option value="katakana">外来语片假名 (katakana)</option>
+            <option value="counter">数量词 (counter)</option>
+            <option value="proper_noun">人名/地名/称谓</option>
+            <option value="question">疑问本 (question)</option>
+          </select>
+          <select id="kbLevel" class="select">
+            <option value="all">全部级别</option>
+            <option value="N5">N5</option>
+            <option value="N4">N4</option>
+            <option value="N3">N3</option>
+            <option value="N2">N2</option>
+            <option value="N1">N1</option>
+            <option value="CUSTOM">自定义/职场</option>
+          </select>
+          <select id="kbStatus" class="select">
+            <option value="active_only" selected>仅看已激活学习池</option>
+            <option value="all">全部（含未激活 N5-N1）</option>
+            <option value="inbox">新收录 (inbox)</option>
+            <option value="learning">学习中 (learning)</option>
+            <option value="reviewing">巩固中 (reviewing)</option>
+            <option value="familiar">较熟悉 (familiar)</option>
+            <option value="mastered">已学会 (mastered)</option>
+            <option value="unseen">未激活基座 (unseen)</option>
+          </select>
+          <select id="kbSort" class="select">
+            <option value="relevance">默认智能排序</option>
+            <option value="due">到期时间优先</option>
+            <option value="proficiency_asc">熟练度从低到高</option>
+            <option value="proficiency_desc">熟练度从高到低</option>
+            <option value="recent">最近更新</option>
+            <option value="level">按 N5→N1</option>
+          </select>
+        </div>
+
+        <div class="kb-layout">
+          <div class="card kb-list-pane">
+            <div class="kb-meta-bar">
+              <span id="kbCountInfo" class="muted">加载中...</span>
+              <div class="pager">
+                <button class="btn btn-sm btn-ghost" id="btnKbPrev">上一页</button>
+                <span id="kbPageNum" class="muted">1</span>
+                <button class="btn btn-sm btn-ghost" id="btnKbNext">下一页</button>
+              </div>
+            </div>
+            <div id="kbTableWrap" class="kb-list"></div>
+          </div>
+
+          <div class="card kb-detail-pane" id="kbDetailPane">
+            <div class="empty-state">点击左侧任意知识条目，查看详解、例句、FSRS 记忆参数或直接闪卡测试。</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 3: EXAMS & INTERACTIVE BOOKLET -->
+      <section class="view" id="view-exams">
+        <div id="examHubContainer">
+          <header class="page-header">
+            <div>
+              <p class="eyebrow">EXAM STUDIO &amp; GRADING</p>
+              <h1>每日考卷中心（Web 互动 + 外部 AI 双模式）</h1>
+            </div>
+          </header>
+
+          <div class="card exam-builder">
+            <h3>一键按 FSRS 遗忘曲线生成新考卷</h3>
+            <div class="builder-row">
+              <label>
+                <span>组卷策略</span>
+                <select id="autoExamMode" class="select">
+                  <option value="balanced">综合智能平衡（推荐）</option>
+                  <option value="due_first">遗忘临界抢救优先</option>
+                  <option value="weak_first">错题/易忘攻坚</option>
+                  <option value="new_first">新采集词条首轮测</option>
+                  <option value="verb_drill">动词专项训练</option>
+                  <option value="grammar_drill">语法与辨析专项</option>
+                </select>
+              </label>
+              <label>
+                <span>题量</span>
+                <input type="number" id="autoExamCount" class="input" value="12" min="3" max="50" style="width:90px" />
+              </label>
+              <label>
+                <span>限定等级（可选）</span>
+                <select id="autoExamLevel" class="select">
+                  <option value="">全部已激活</option>
+                  <option value="N5">仅 N5</option>
+                  <option value="N4">仅 N4</option>
+                  <option value="N3">仅 N3</option>
+                  <option value="N2">仅 N2</option>
+                  <option value="N1">仅 N1</option>
+                </select>
+              </label>
+              <label class="checkbox-label">
+                <input type="checkbox" id="autoExamSpotCheck" checked />
+                <span>含 10% 已学会防遗忘抽检</span>
+              </label>
+              <button class="btn btn-primary" id="btnGenerateExam">立即生成并开考</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>全部考卷（含 Codex / Claude / Gemini 推送的考卷）</h2>
+              <button class="btn btn-sm btn-ghost" id="btnRefreshExams">刷新</button>
+            </div>
+            <div id="examListContainer" class="stack-list"></div>
+          </div>
+        </div>
+
+        <div id="examBookletContainer" class="hidden"></div>
+      </section>
+
+      <!-- VIEW 4: INBOX & CAPTURES -->
+      <section class="view" id="view-inbox">
+        <header class="page-header">
+          <div>
+            <p class="eyebrow">AI CAPTURE LOG &amp; DOUBT NOTEBOOK</p>
+            <h1>碎片采集箱与疑问解构本</h1>
+          </div>
+        </header>
+
+        <div class="two-col">
+          <div class="card">
+            <div class="card-head">
+              <h2>跨 AI 采集入库历史</h2>
+              <button class="btn btn-sm btn-ghost" id="btnRefreshCaptures">刷新</button>
+            </div>
+            <div id="capturesList" class="stack-list"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>手动记一条日语疑问 / 句子解构</h2>
+            </div>
+            <p class="hint">平时你也可以直接把截图或句子丢给 Codex / Claude / Gemini，它们会自动调用 MCP 接口录入到这里。</p>
+            <form id="quickDoubtForm" class="form-stack">
+              <label>
+                <span>疑问标题（如：～限って 的消极语感）</span>
+                <input type="text" id="doubtTitle" class="input" required placeholder="简短概括你遇到的疑问或记忆冲突点" />
+              </label>
+              <label>
+                <span>遇到的日语原句</span>
+                <textarea id="doubtSentence" class="textarea" rows="3" placeholder="粘贴原句，例如：仕事ができない人に限って、褒められるもんだよね"></textarea>
+              </label>
+              <label>
+                <span>我的困惑 / 与记忆不一致之处</span>
+                <textarea id="doubtPoint" class="textarea" rows="2" placeholder="当时卡在哪儿了？"></textarea>
+              </label>
+              <label>
+                <span>解答结论（可先留空，回头让 AI 补充）</span>
+                <textarea id="doubtResolution" class="textarea" rows="3" placeholder="核实后的正确理解"></textarea>
+              </label>
+              <label>
+                <span>关联词汇/语法（逗号分隔，自动关联词库）</span>
+                <input type="text" id="doubtRelated" class="input" placeholder="例如：限る, 褒める" />
+              </label>
+              <button type="submit" class="btn btn-primary">存入疑问本并加入复习</button>
+            </form>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 5: REFERENCE TABLES -->
+      <section class="view" id="view-references">
+        <header class="page-header">
+          <div>
+            <p class="eyebrow">QUICK REFERENCE HANDBOOK</p>
+            <h1>日语速查参考手册（原表格四大矩阵）</h1>
+          </div>
+        </header>
+        <div class="tab-bar" id="refTabs">
+          <button class="tab active" data-ref="verb_conjugation">动词活用全景表</button>
+          <button class="tab" data-ref="counters">数量词与音变</button>
+          <button class="tab" data-ref="keigo">敬语三态对照</button>
+          <button class="tab" data-ref="kinship">家族称谓自他表</button>
+        </div>
+        <div class="card" id="refTableContainer"></div>
+      </section>
+
+      <!-- VIEW 6: CROSS-AI INTEGRATIONS -->
+      <section class="view" id="view-integrations">
+        <header class="page-header">
+          <div>
+            <p class="eyebrow">MCP &amp; REST API GATEWAY</p>
+            <h1>跨 AI 工具接入中心（Codex · Claude · Gemini · NAS）</h1>
+          </div>
+        </header>
+        <div id="integrationsContent" class="stack-list"></div>
+      </section>
+    </main>
+  </div>
+
+  <!-- MODAL: ADD / EDIT KNOWLEDGE ITEM -->
+  <div class="modal-backdrop hidden" id="itemModal">
+    <div class="modal">
+      <div class="modal-head">
+        <h2 id="itemModalTitle">新增知识点</h2>
+        <button class="btn btn-ghost btn-sm" id="btnCloseItemModal">✕</button>
+      </div>
+      <form id="itemForm" class="form-stack">
+        <input type="hidden" id="fItemId" />
+        <div class="form-row">
+          <label>
+            <span>类型</span>
+            <select id="fItemType" class="select">
+              <option value="vocab">词汇 (vocab)</option>
+              <option value="verb">动词详解 (verb)</option>
+              <option value="grammar">语法文型 (grammar)</option>
+              <option value="expression">固定短语 (expression)</option>
+              <option value="nuance">近义词语感 (nuance)</option>
+              <option value="keigo">敬语三态 (keigo)</option>
+              <option value="katakana">外来语片假名 (katakana)</option>
+              <option value="counter">数量词 (counter)</option>
+              <option value="proper_noun">人名/地名/称谓</option>
+              <option value="question">疑问本 (question)</option>
+            </select>
+          </label>
+          <label>
+            <span>JLPT 等级</span>
+            <select id="fJlptLevel" class="select">
+              <option value="CUSTOM">自定义/职场</option>
+              <option value="N5">N5</option>
+              <option value="N4">N4</option>
+              <option value="N3">N3</option>
+              <option value="N2">N2</option>
+              <option value="N1">N1</option>
+            </select>
+          </label>
+          <label>
+            <span>掌握状态</span>
+            <select id="fStatus" class="select">
+              <option value="inbox">新收录 (inbox)</option>
+              <option value="learning">学习中 (learning)</option>
+              <option value="reviewing">巩固中 (reviewing)</option>
+              <option value="familiar">较熟悉 (familiar)</option>
+              <option value="mastered">已学会 (mastered)</option>
+            </select>
+          </label>
+        </div>
+        <div class="form-row">
+          <label style="flex:2">
+            <span>日语词条 / 语法名 *</span>
+            <input type="text" id="fTerm" class="input" required />
+          </label>
+          <label style="flex:2">
+            <span>假名读音</span>
+            <input type="text" id="fReading" class="input" />
+          </label>
+          <label style="flex:1">
+            <span>词性</span>
+            <input type="text" id="fPos" class="input" placeholder="名 / 五段·自 / 语法" />
+          </label>
+        </div>
+        <label>
+          <span>中文核心含义</span>
+          <input type="text" id="fMeaningZh" class="input" />
+        </label>
+        <label>
+          <span>详细解析 / 接续规则 / 辨析要点</span>
+          <textarea id="fExplanation" class="textarea" rows="3"></textarea>
+        </label>
+        <label>
+          <span>例句（每行一条，支持 `日文 | 中文` 格式）</span>
+          <textarea id="fExamples" class="textarea" rows="2" placeholder="日本語を勉強しています | 我正在学习日语"></textarea>
+        </label>
+        <div class="form-row">
+          <label style="flex:1">
+            <span>标签（逗号分隔）</span>
+            <input type="text" id="fTags" class="input" placeholder="商务, 动词, 易混" />
+          </label>
+          <label style="flex:1">
+            <span>个人备注 / 自他配对</span>
+            <input type="text" id="fNote" class="input" placeholder="例如：↔ 上げる" />
+          </label>
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" id="btnCancelItemModal">取消</button>
+          <button type="submit" class="btn btn-primary">保存</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

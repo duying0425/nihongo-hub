@@ -1,0 +1,356 @@
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app import config
+from app.db import init_db
+from app.main import create_app
+from app.mastery import apply_review
+from app.models import (
+    AutoExamRequest,
+    ExamCreateRequest,
+    ExamGradingRequest,
+    ExamQuestionCreate,
+    GradeQuestionResult,
+    IngestRequest,
+    KnowledgeItemInput,
+    QuestionNoteInput,
+    WebAnswerItem,
+    WebExamSubmitRequest,
+)
+from app.service import (
+    create_exam,
+    get_knowledge_item,
+    get_learning_dashboard,
+    get_review_candidates,
+    ingest_study_notes,
+    lookup_knowledge,
+    submit_exam_grading,
+    submit_web_exam,
+)
+
+
+@pytest.fixture()
+def temp_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    db_file = tmp_path / "test_nihongo.db"
+    monkeypatch.setattr(config, "DB_PATH", db_file)
+    init_db(db_file)
+    return db_file
+
+
+def test_fsrs_mastery_graduation_and_lapse():
+    """Verify multi-day graduation threshold prevents same-day cramming and lapses on mistake."""
+    item = {
+        "status": "inbox",
+        "fsrs_stability": 0.0,
+        "fsrs_difficulty": 5.0,
+        "fsrs_state": 0,
+        "proficiency_score": 10.0,
+        "review_count": 0,
+        "correct_count": 0,
+        "wrong_count": 0,
+        "lapse_count": 0,
+        "streak": 0,
+        "active_recall_correct": 0,
+        "distinct_correct_days": 0,
+        "correct_dates_json": "[]",
+        "last_reviewed_at": None,
+        "mastered_at": None,
+    }
+    t0 = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)
+
+    # 1. Same-day 4x cramming should NOT graduate (fails distinct_days >= 3 & stability >= 21)
+    cur = dict(item)
+    for i in range(4):
+        out = apply_review(cur, rating=3, recall_depth="recognition", now=t0 + timedelta(minutes=10 * i))
+        cur.update(
+            status=out.new_status,
+            fsrs_stability=out.new_stability,
+            fsrs_difficulty=out.new_difficulty,
+            fsrs_state=out.new_fsrs_state,
+            proficiency_score=out.new_proficiency,
+            review_count=out.review_count,
+            correct_count=out.correct_count,
+            wrong_count=out.wrong_count,
+            lapse_count=out.lapse_count,
+            streak=out.streak,
+            active_recall_correct=out.active_recall_correct,
+            distinct_correct_days=out.distinct_correct_days,
+            correct_dates_json=json.dumps(out.correct_dates),
+            last_reviewed_at=(t0 + timedelta(minutes=10 * i)).isoformat(),
+            mastered_at=out.mastered_at,
+        )
+    assert cur["status"] != "mastered"
+    assert cur["distinct_correct_days"] == 1
+
+    # 2. Properly spaced reviews across days DO graduate to mastered
+    cur = dict(item)
+    review_days = [0, 2, 7, 16]
+    for day_offset in review_days:
+        dt = t0 + timedelta(days=day_offset)
+        out = apply_review(cur, rating=4, recall_depth="production", now=dt)
+        cur.update(
+            status=out.new_status,
+            fsrs_stability=out.new_stability,
+            fsrs_difficulty=out.new_difficulty,
+            fsrs_state=out.new_fsrs_state,
+            proficiency_score=out.new_proficiency,
+            review_count=out.review_count,
+            correct_count=out.correct_count,
+            wrong_count=out.wrong_count,
+            lapse_count=out.lapse_count,
+            streak=out.streak,
+            active_recall_correct=out.active_recall_correct,
+            distinct_correct_days=out.distinct_correct_days,
+            correct_dates_json=json.dumps(out.correct_dates),
+            last_reviewed_at=dt.isoformat(),
+            mastered_at=out.mastered_at,
+        )
+    assert cur["status"] == "mastered"
+    assert cur["fsrs_stability"] >= 21.0
+    assert cur["distinct_correct_days"] >= 3
+
+    # 3. Getting a mastered item wrong lapses it back to learning with lapse_count++
+    lapse_out = apply_review(cur, rating=1, recall_depth="production", now=t0 + timedelta(days=40))
+    assert lapse_out.new_status == "learning"
+    assert lapse_out.transition_event == "lapsed"
+    assert lapse_out.lapse_count == 1
+    assert lapse_out.streak == 0
+
+
+def test_ingest_dedupe_reactivate_and_lapse(temp_db: Path):
+    # Pre-seed one unseen N3 item and one mastered item
+    res1 = ingest_study_notes(
+        IngestRequest(
+            source_ai="claude",
+            raw_input="締切に間に合わないかもしれません。",
+            items=[
+                KnowledgeItemInput(
+                    item_type="verb",
+                    term="間に合う",
+                    reading="まにあう",
+                    jlpt_level="N4",
+                    meaning_zh="赶上、来得及",
+                    extra={"verb_group": "五段", "transitivity": "自"},
+                    examples=["電車に間に合いました"],
+                    initial_status="mastered",
+                ),
+                KnowledgeItemInput(
+                    item_type="grammar",
+                    term="～かもしれない",
+                    jlpt_level="N4",
+                    meaning_zh="也许、说不定",
+                    extra={"structure": "普通形 + かもしれない"},
+                ),
+            ],
+            questions=[
+                QuestionNoteInput(
+                    title="間に合う 的助词用 に 还是 を？",
+                    source_sentence="締切に間に合わないかもしれません。",
+                    doubt_point="不确定赶上时间点用什么助词",
+                    ai_resolution="「間に合う」是自动词，对象用助词「に」（締切に間に合う）。",
+                    related_terms=["間に合う"],
+                )
+            ],
+        ),
+        db_path=temp_db,
+    )
+    assert len(res1["receipt"]["created"]) == 2
+    assert len(res1["receipt"]["questions_logged"]) == 1
+
+    # Re-ingest same verb with mark_confused=True -> should lapse from mastered!
+    res2 = ingest_study_notes(
+        IngestRequest(
+            source_ai="codex",
+            raw_input="会議に間に合いますか？",
+            items=[
+                KnowledgeItemInput(
+                    item_type="verb",
+                    term="間に合う",
+                    reading="まにあう",
+                    meaning_zh="赶得上",
+                    examples=["会議に間に合いますか？"],
+                    mark_confused=True,
+                )
+            ],
+        ),
+        db_path=temp_db,
+    )
+    assert len(res2["receipt"]["lapsed_from_mastered"]) == 1
+    lapsed_id = res2["receipt"]["lapsed_from_mastered"][0]["id"]
+    item = get_knowledge_item(lapsed_id, db_path=temp_db)
+    assert item is not None
+    assert item["status"] == "learning"
+    assert item["lapse_count"] == 1
+    assert len(item["examples"]) == 2
+
+
+def test_dual_mode_exam_web_and_ai_grading(temp_db: Path):
+    ing = ingest_study_notes(
+        IngestRequest(
+            source_ai="gemini",
+            raw_input="検収が完了しました。",
+            items=[
+                KnowledgeItemInput(item_type="vocab", term="検収", reading="けんしゅう", jlpt_level="N1", meaning_zh="验收"),
+                KnowledgeItemInput(item_type="verb", term="整える", reading="ととのえる", jlpt_level="N3", meaning_zh="整理、调整"),
+            ],
+        ),
+        db_path=temp_db,
+    )
+    id1 = ing["receipt"]["created"][0]["id"]
+    id2 = ing["receipt"]["created"][1]["id"]
+
+    # AI creates a mixed exam with 1 objective + 1 subjective question
+    exam = create_exam(
+        ExamCreateRequest(
+            title="每日测试 #1",
+            source_ai="gemini",
+            questions=[
+                ExamQuestionCreate(
+                    question_type="reading",
+                    prompt="请写出「検収」的假名读音",
+                    correct_answer="けんしゅう",
+                    knowledge_item_ids=[id1],
+                ),
+                ExamQuestionCreate(
+                    question_type="translation",
+                    prompt="请将「请整理好会议资料」翻译成日语（使用 整える）",
+                    correct_answer="会議の資料を整えてください。",
+                    knowledge_item_ids=[id2],
+                ),
+            ],
+        ),
+        db_path=temp_db,
+    )
+    assert exam["status"] == "open"
+    q1_id = exam["questions"][0]["id"]
+    q2_id = exam["questions"][1]["id"]
+
+    # User submits on Web: q1 auto-graded, q2 left for AI grading
+    web_res = submit_web_exam(
+        exam["id"],
+        WebExamSubmitRequest(
+            answers=[
+                WebAnswerItem(question_id=q1_id, user_answer="けんしゅう"),
+                WebAnswerItem(question_id=q2_id, user_answer="会議の資料を整えてください"),
+            ]
+        ),
+        db_path=temp_db,
+    )
+    assert web_res is not None
+    assert web_res["status"] == "submitted_pending_ai"
+    assert web_res["questions"][0]["is_correct"] is True
+    assert web_res["questions"][1]["is_correct"] is None
+
+    # External AI grades subjective q2
+    ai_res = submit_exam_grading(
+        exam["id"],
+        ExamGradingRequest(
+            graded_by="claude",
+            results=[
+                GradeQuestionResult(
+                    order_no=2,
+                    is_correct=True,
+                    score=1.0,
+                    rating=4,
+                    ai_feedback="表达非常地道准确！",
+                )
+            ],
+        ),
+        db_path=temp_db,
+    )
+    assert ai_res is not None
+    assert ai_res["status"] == "graded"
+    assert ai_res["score_percent"] == 100.0
+    assert get_knowledge_item(id1, db_path=temp_db)["correct_count"] == 1
+    assert get_knowledge_item(id2, db_path=temp_db)["correct_count"] == 1
+
+
+def test_fastapi_and_streamable_http_mcp_endpoints(temp_db: Path):
+    app = create_app(db_path=temp_db)
+    with TestClient(app) as client:
+        # Health & Dashboard & References
+        assert client.get("/api/v1/health").status_code == 200
+        assert client.get("/api/v1/dashboard").status_code == 200
+        refs = client.get("/api/v1/references").json()
+        assert "verb_conjugation" in refs and "keigo" in refs
+
+        # REST ingest -> auto exam -> web submit
+        ing = client.post(
+            "/api/v1/ingest",
+            json={
+                "source_ai": "codex",
+                "raw_input": "稟議を通す",
+                "items": [
+                    {"item_type": "vocab", "term": "稟議", "reading": "りんぎ", "meaning_zh": "审批流程"},
+                    {"item_type": "vocab", "term": "納品", "reading": "のうひん", "meaning_zh": "交付成果物"},
+                    {"item_type": "vocab", "term": "工数", "reading": "こうすう", "meaning_zh": "工时"},
+                    {"item_type": "vocab", "term": "進捗", "reading": "しんちょく", "meaning_zh": "进展"},
+                ],
+            },
+        )
+        assert ing.status_code == 200
+        assert len(ing.json()["receipt"]["created"]) == 4
+
+        auto = client.post("/api/v1/exams/auto", json={"count": 4, "focus_mode": "balanced"})
+        assert auto.status_code == 200
+        assert auto.json()["total_questions"] == 4
+
+        # Streamable HTTP MCP endpoint JSON-RPC initialize + tools/list
+        mcp_headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        }
+        init_resp = client.post(
+            "/mcp",
+            follow_redirects=False,
+            headers=mcp_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "pytest-client", "version": "1.0"},
+                },
+            },
+        )
+        assert init_resp.status_code == 200
+        init_data = init_resp.json()
+        assert "result" in init_data
+        assert init_data["result"]["serverInfo"]["name"] == "nihongo-hub"
+
+        tools_resp = client.post(
+            "/mcp",
+            headers=mcp_headers,
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+        )
+        assert tools_resp.status_code == 200
+        tool_names = [t["name"] for t in tools_resp.json()["result"]["tools"]]
+        assert "tool_ingest_study_notes" in tool_names
+        assert "tool_get_review_candidates" in tool_names
+        assert "tool_create_exam" in tool_names
+        assert "tool_submit_exam_grading" in tool_names
+
+        # Actually invoke an MCP tool over Streamable HTTP
+        call_resp = client.post(
+            "/mcp",
+            headers=mcp_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "tool_lookup_knowledge", "arguments": {"query": "稟議"}},
+            },
+        )
+        assert call_resp.status_code == 200
+        content_text = call_resp.json()["result"]["content"][0]["text"]
+        parsed = json.loads(content_text)
+        assert parsed["total"] == 1
+        assert parsed["items"][0]["term"] == "稟議"

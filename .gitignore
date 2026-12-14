@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# Local secrets & runtime configuration
+.env
+.env.local
+.env.*.local
+
+# Personal database & private seed data (keep open-source N5-N1 seed_sources)
+data/*.db
+data/*.db-*
+data/personal_seed.json
+data/personal_*
+*.sqlite
+*.sqlite3
+
+# Logs & OS artifacts
+*.log
+.DS_Store
+Thumbs.db
+
+# Docker overrides
+docker-compose.override.yml

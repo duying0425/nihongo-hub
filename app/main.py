@@ -1,0 +1,331 @@
+from __future__ import annotations
+
+import contextlib
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from app.config import API_KEY, BASE_DIR, PORT, PUBLIC_URL, STATIC_DIR
+from app.db import db_session, init_db
+from app.exam_generator import generate_auto_exam
+from app.mcp_server import build_mcp_server
+from mcp.server.transport_security import TransportSecuritySettings
+from app.models import (
+    AutoExamRequest,
+    ExamCreateRequest,
+    ExamGradingRequest,
+    IngestRequest,
+    KnowledgeItemInput,
+    KnowledgeUpdateRequest,
+    MasterySettingsUpdate,
+    QuickReviewRequest,
+    StatusUpdateRequest,
+    WebExamSubmitRequest,
+)
+from app.seed.reference_tables import ALL_REFERENCE_TABLES
+from app.service import (
+    create_exam,
+    create_single_knowledge_item,
+    get_exam_detail,
+    get_knowledge_item,
+    get_learning_dashboard,
+    get_mastery_settings,
+    get_review_candidates,
+    ingest_study_notes,
+    list_captures,
+    list_exams,
+    lookup_knowledge,
+    record_quick_review,
+    submit_exam_grading,
+    submit_web_exam,
+    update_knowledge_item,
+    update_knowledge_status,
+    update_mastery_settings,
+)
+
+
+def create_app(db_path: Path | None = None) -> FastAPI:
+    # Build Streamable HTTP MCP sub-app (stateless mode works cleanly across Docker/NAS restarts)
+    mcp_srv = build_mcp_server()
+    mcp_http_app = mcp_srv.streamable_http_app(
+        streamable_http_path="/mcp",
+        json_response=True,
+        stateless_http=True,
+        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+    )
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        init_db(db_path)
+        async with mcp_srv.session_manager.run():
+            yield
+
+    app = FastAPI(
+        title="Nihongo Hub API",
+        description="AI-assisted Japanese Learning, Mastery (FSRS), Exam & Cross-AI MCP Hub",
+        version="1.0.0",
+        lifespan=lifespan,
+    )
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.middleware("http")
+    async def api_key_guard(request: Request, call_next: Any):
+        if API_KEY and (
+            request.url.path.startswith("/api/v1/")
+            or request.url.path.startswith("/mcp")
+        ):
+            if request.url.path == "/api/v1/health":
+                return await call_next(request)
+            header_key = request.headers.get("X-API-Key", "").strip()
+            auth = request.headers.get("Authorization", "").strip()
+            bearer = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+            query_key = request.query_params.get("api_key", "").strip()
+            if API_KEY not in (header_key, bearer, query_key):
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "Unauthorized: invalid or missing API Key (X-API-Key / Bearer token)."},
+                )
+        return await call_next(request)
+
+    # Note: Streamable HTTP MCP app is mounted at "/" after all FastAPI routes so POST /mcp returns 200 directly without 307 redirect.
+
+    @app.get("/api/v1/health")
+    def health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "service": "nihongo-hub",
+            "mcp_endpoint": f"{PUBLIC_URL}/mcp",
+            "auth_required": bool(API_KEY),
+        }
+
+    @app.get("/api/v1/dashboard")
+    def api_dashboard() -> dict[str, Any]:
+        return get_learning_dashboard(db_path=db_path)
+
+    @app.get("/api/v1/settings")
+    def api_get_settings() -> dict[str, Any]:
+        return get_mastery_settings(db_path=db_path)
+
+    @app.patch("/api/v1/settings")
+    def api_update_settings(payload: MasterySettingsUpdate) -> dict[str, Any]:
+        return update_mastery_settings(payload, db_path=db_path)
+
+    @app.get("/api/v1/knowledge")
+    def api_list_knowledge(
+        query: str = "",
+        item_type: str = "all",
+        jlpt_level: str = "all",
+        status: str = "all",
+        active_only: bool = False,
+        tag: str | None = None,
+        source: str | None = None,
+        sort_by: str = "relevance",
+        limit: int = Query(30, ge=1, le=200),
+        offset: int = Query(0, ge=0),
+    ) -> dict[str, Any]:
+        return lookup_knowledge(
+            query=query,
+            item_type=item_type,
+            jlpt_level=jlpt_level,
+            status=status,
+            active_only=active_only,
+            tag=tag,
+            source=source,
+            sort_by=sort_by,
+            limit=limit,
+            offset=offset,
+            db_path=db_path,
+        )
+
+    @app.post("/api/v1/knowledge")
+    def api_create_knowledge(payload: KnowledgeItemInput) -> dict[str, Any]:
+        return create_single_knowledge_item(payload, source="manual", db_path=db_path)
+
+    @app.get("/api/v1/knowledge/{item_id}")
+    def api_get_knowledge(item_id: int) -> dict[str, Any]:
+        item = get_knowledge_item(item_id, db_path=db_path)
+        if not item:
+            raise HTTPException(status_code=404, detail="Knowledge item not found")
+        return item
+
+    @app.patch("/api/v1/knowledge/{item_id}")
+    def api_update_knowledge(item_id: int, payload: KnowledgeUpdateRequest) -> dict[str, Any]:
+        item = update_knowledge_item(item_id, payload, db_path=db_path)
+        if not item:
+            raise HTTPException(status_code=404, detail="Knowledge item not found")
+        return item
+
+    @app.patch("/api/v1/knowledge/{item_id}/status")
+    def api_update_status(item_id: int, payload: StatusUpdateRequest) -> dict[str, Any]:
+        item = update_knowledge_status(item_id, payload, db_path=db_path)
+        if not item:
+            raise HTTPException(status_code=404, detail="Knowledge item not found")
+        return item
+
+    @app.post("/api/v1/knowledge/{item_id}/review")
+    def api_quick_review(item_id: int, payload: QuickReviewRequest) -> dict[str, Any]:
+        res = record_quick_review(item_id, payload, db_path=db_path)
+        if not res:
+            raise HTTPException(status_code=404, detail="Knowledge item not found")
+        return res
+
+    @app.delete("/api/v1/knowledge/{item_id}")
+    def api_delete_knowledge(item_id: int) -> dict[str, Any]:
+        with db_session(db_path) as conn:
+            cur = conn.execute("DELETE FROM knowledge_items WHERE id = ?", (item_id,))
+            if cur.rowcount == 0:
+                raise HTTPException(status_code=404, detail="Knowledge item not found")
+        return {"deleted": True, "id": item_id}
+
+    @app.post("/api/v1/ingest")
+    def api_ingest(payload: IngestRequest) -> dict[str, Any]:
+        return ingest_study_notes(payload, db_path=db_path)
+
+    @app.get("/api/v1/captures")
+    def api_captures(limit: int = Query(30, ge=1, le=100)) -> list[dict[str, Any]]:
+        return list_captures(limit=limit, db_path=db_path)
+
+    @app.get("/api/v1/review/candidates")
+    def api_review_candidates(
+        limit: int = Query(15, ge=1, le=100),
+        jlpt_levels: str | None = None,
+        item_types: str | None = None,
+        focus_mode: str = "balanced",
+        include_mastered_spot_check: bool = True,
+    ) -> dict[str, Any]:
+        lvls = [x.strip() for x in jlpt_levels.split(",") if x.strip()] if jlpt_levels else None
+        types = [x.strip() for x in item_types.split(",") if x.strip()] if item_types else None
+        return get_review_candidates(
+            limit=limit,
+            jlpt_levels=lvls,
+            item_types=types,
+            focus_mode=focus_mode,
+            include_mastered_spot_check=include_mastered_spot_check,
+            db_path=db_path,
+        )
+
+    @app.get("/api/v1/exams")
+    def api_list_exams(limit: int = Query(30, ge=1, le=100)) -> list[dict[str, Any]]:
+        return list_exams(limit=limit, db_path=db_path)
+
+    @app.post("/api/v1/exams")
+    def api_create_exam(payload: ExamCreateRequest) -> dict[str, Any]:
+        return create_exam(payload, db_path=db_path)
+
+    @app.post("/api/v1/exams/auto")
+    def api_auto_exam(payload: AutoExamRequest) -> dict[str, Any]:
+        try:
+            return generate_auto_exam(payload, db_path=db_path)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @app.get("/api/v1/exams/{exam_id}")
+    def api_get_exam(exam_id: int) -> dict[str, Any]:
+        detail = get_exam_detail(exam_id, db_path=db_path)
+        if not detail:
+            raise HTTPException(status_code=404, detail="Exam not found")
+        return detail
+
+    @app.post("/api/v1/exams/{exam_id}/submit-web")
+    def api_submit_web_exam(exam_id: int, payload: WebExamSubmitRequest) -> dict[str, Any]:
+        detail = submit_web_exam(exam_id, payload, db_path=db_path)
+        if not detail:
+            raise HTTPException(status_code=404, detail="Exam not found")
+        return detail
+
+    @app.post("/api/v1/exams/{exam_id}/grade")
+    def api_grade_exam(exam_id: int, payload: ExamGradingRequest) -> dict[str, Any]:
+        detail = submit_exam_grading(exam_id, payload, db_path=db_path)
+        if not detail:
+            raise HTTPException(status_code=404, detail="Exam not found")
+        return detail
+
+    @app.get("/api/v1/references")
+    def api_references() -> dict[str, Any]:
+        return ALL_REFERENCE_TABLES
+
+    @app.get("/api/v1/integrations")
+    def api_integrations(request: Request) -> dict[str, Any]:
+        base = str(request.base_url).rstrip("/")
+        proj_dir = str(BASE_DIR).replace("\\", "\\\\")
+        return {
+            "base_url": base,
+            "mcp_http_url": f"{base}/mcp",
+            "openapi_url": f"{base}/docs",
+            "project_dir": str(BASE_DIR),
+            "stdio_mcp_config": {
+                "mcpServers": {
+                    "nihongo-hub": {
+                        "command": "python",
+                        "args": ["-m", "app.mcp_server"],
+                        "cwd": str(BASE_DIR),
+                        "env": {
+                            "NIHONGO_PUBLIC_URL": base,
+                        },
+                    }
+                }
+            },
+            "streamable_http_mcp_config": {
+                "mcpServers": {
+                    "nihongo-hub": {
+                        "url": f"{base}/mcp",
+                    }
+                }
+            },
+            "codex_toml_snippet": (
+                "[mcp_servers.nihongo_hub]\n"
+                f'url = "{base}/mcp"\n\n'
+                "# 或本机 stdio 模式：\n"
+                "# [mcp_servers.nihongo_hub]\n"
+                '# command = "python"\n'
+                '# args = ["-m", "app.mcp_server"]\n'
+                f'# cwd = "{proj_dir}"'
+            ),
+            "ai_capture_prompt": (
+                "我发给你的日语截图/句子里可能有我不熟悉的词汇、动词（请区分五段/一段与自他对应）、语法、固定短语或语感疑问。\n"
+                "请先用 nihongo-hub 的 lookup_knowledge 查一下我系统里是否已有记录及掌握状态，\n"
+                "然后帮我逐项拆解讲透，并调用 ingest_study_notes 把提取到的知识点和疑问卡片写入系统（如果原为已学会但这次我又忘了，请设 mark_confused=true），\n"
+                "最后把系统的入库回执告诉我。"
+            ),
+            "ai_exam_prompt": (
+                "请调用 nihongo-hub 的 get_review_candidates(limit=12, focus_mode='balanced') 获取我今天最该巩固的日语知识点，"
+                "结合真实日语职场与生活语境为我出 12 道考题（混合单选、汉字写假名、动词自他/变形、语法填空、近义辨析与中译日），"
+                "调用 create_exam 写入系统并把 Web 作答链接和题目发给我。等我交卷后，你再调用 submit_exam_grading 判分并汇报哪些词条升级或毕业了。"
+            ),
+            "ai_grade_web_prompt": (
+                "我刚刚在 Nihongo Hub 网页端提交了考卷 #考卷ID（里面的客观题已自动判分，主观题待精批）。"
+                "请调用 get_exam_detail 读取我的作答，对主观题给出地道日语点评和错因分析，然后调用 submit_exam_grading 回写成绩并告诉我本次熟练度变化。"
+            ),
+        }
+
+    # Serve Static Web UI
+    STATIC_DIR.mkdir(parents=True, exist_ok=True)
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    @app.get("/")
+    def serve_index() -> FileResponse:
+        return FileResponse(STATIC_DIR / "index.html")
+
+    # Mount Streamable HTTP MCP app last so /mcp handles POST directly without 307 trailing-slash redirect
+    app.mount("/", mcp_http_app)
+
+    return app
+
+
+app = create_app()
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run("app.main:app", host="0.0.0.0", port=PORT, reload=False)
