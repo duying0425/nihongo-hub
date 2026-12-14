@@ -373,3 +373,131 @@ def test_fastapi_and_streamable_http_mcp_endpoints(temp_db: Path):
         parsed = json.loads(content_text)
         assert parsed["total"] == 1
         assert parsed["items"][0]["term"] == "稟議"
+
+
+def test_mcp_oauth2_pkce_dcr_flow(temp_db: Path, monkeypatch: pytest.MonkeyPatch):
+    """End-to-end RFC 9728 + RFC 8414 + RFC 7591 + PKCE OAuth 2.0 flow for Gemini/Claude/ChatGPT MCP."""
+    import base64
+    import hashlib
+    from urllib.parse import parse_qs, urlparse
+
+    monkeypatch.setattr(main_mod, "API_KEY", "test_secret_key_123")
+    app = create_app(db_path=temp_db)
+    with TestClient(app) as client:
+        # 1. Unauthenticated /mcp returns 401 with RFC 9728 WWW-Authenticate header
+        r401 = client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+        assert r401.status_code == 401
+        assert "resource_metadata=" in r401.headers.get("www-authenticate", "")
+
+        # 2. Discovery metadata endpoints
+        prm = client.get("/.well-known/oauth-protected-resource").json()
+        assert prm["resource"].endswith("/mcp")
+        asm = client.get("/.well-known/oauth-authorization-server").json()
+        assert asm["registration_endpoint"].endswith("/oauth/register")
+        assert "S256" in asm["code_challenge_methods_supported"]
+
+        # 3. Dynamic Client Registration (RFC 7591)
+        reg = client.post(
+            "/oauth/register",
+            json={
+                "client_name": "Gemini MCP Connector",
+                "redirect_uris": ["https://gemini.google.com/oauth/callback"],
+                "token_endpoint_auth_method": "none",
+            },
+        )
+        assert reg.status_code == 201
+        client_id = reg.json()["client_id"]
+
+        # 4. Authorization page + PKCE S256
+        verifier = "verifier_abc1234567890_secret_pkce_string"
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
+
+        auth_get = client.get(
+            "/oauth/authorize",
+            params={
+                "response_type": "code",
+                "client_id": client_id,
+                "redirect_uri": "https://gemini.google.com/oauth/callback",
+                "state": "xyz999",
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "scope": "mcp:tools",
+            },
+        )
+        assert auth_get.status_code == 200
+        assert "Gemini MCP Connector" in auth_get.text
+
+        # Wrong key -> 401
+        bad_post = client.post(
+            "/oauth/authorize",
+            follow_redirects=False,
+            data={
+                "client_id": client_id,
+                "redirect_uri": "https://gemini.google.com/oauth/callback",
+                "state": "xyz999",
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "scope": "mcp:tools",
+                "decision": "approve",
+                "api_key": "wrong_key",
+            },
+        )
+        assert bad_post.status_code == 401
+
+        # Correct key -> 302 redirect with auth code
+        ok_post = client.post(
+            "/oauth/authorize",
+            follow_redirects=False,
+            data={
+                "client_id": client_id,
+                "redirect_uri": "https://gemini.google.com/oauth/callback",
+                "state": "xyz999",
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "scope": "mcp:tools",
+                "decision": "approve",
+                "api_key": "test_secret_key_123",
+            },
+        )
+        assert ok_post.status_code == 302
+        qs = parse_qs(urlparse(ok_post.headers["location"]).query)
+        assert qs["state"][0] == "xyz999"
+        code = qs["code"][0]
+
+        # 5. Token exchange with PKCE verifier
+        tok_resp = client.post(
+            "/oauth/token",
+            data={
+                "grant_type": "authorization_code",
+                "code": code,
+                "client_id": client_id,
+                "redirect_uri": "https://gemini.google.com/oauth/callback",
+                "code_verifier": verifier,
+            },
+        )
+        assert tok_resp.status_code == 200
+        tok = tok_resp.json()
+        access_token = tok["access_token"]
+        refresh_token = tok["refresh_token"]
+        assert access_token.startswith("nhat_")
+
+        # 6. Call /mcp using OAuth Bearer token
+        mcp_ok = client.post(
+            "/mcp",
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+                "Authorization": f"Bearer {access_token}",
+            },
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+        )
+        assert mcp_ok.status_code == 200
+        assert len(mcp_ok.json()["result"]["tools"]) >= 9
+
+        # 7. Refresh token rotation works
+        ref_resp = client.post(
+            "/oauth/token",
+            data={"grant_type": "refresh_token", "refresh_token": refresh_token, "client_id": client_id},
+        )
+        assert ref_resp.status_code == 200
+        assert ref_resp.json()["access_token"].startswith("nhat_")

@@ -139,6 +139,42 @@ CREATE TABLE IF NOT EXISTS settings (
     value_json TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS oauth_clients (
+    client_id TEXT PRIMARY KEY,
+    client_secret TEXT NOT NULL DEFAULT '',
+    client_name TEXT NOT NULL DEFAULT '',
+    redirect_uris_json TEXT NOT NULL DEFAULT '[]',
+    grant_types_json TEXT NOT NULL DEFAULT '["authorization_code","refresh_token"]',
+    response_types_json TEXT NOT NULL DEFAULT '["code"]',
+    token_endpoint_auth_method TEXT NOT NULL DEFAULT 'none',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS oauth_codes (
+    code TEXT PRIMARY KEY,
+    client_id TEXT NOT NULL,
+    redirect_uri TEXT NOT NULL,
+    code_challenge TEXT NOT NULL DEFAULT '',
+    code_challenge_method TEXT NOT NULL DEFAULT '',
+    scope TEXT NOT NULL DEFAULT 'mcp:tools',
+    resource TEXT NOT NULL DEFAULT '',
+    expires_at TEXT NOT NULL,
+    used INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS oauth_tokens (
+    access_token TEXT PRIMARY KEY,
+    refresh_token TEXT UNIQUE NOT NULL,
+    client_id TEXT NOT NULL,
+    scope TEXT NOT NULL DEFAULT 'mcp:tools',
+    resource TEXT NOT NULL DEFAULT '',
+    expires_at TEXT NOT NULL,
+    refresh_expires_at TEXT NOT NULL,
+    revoked INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
 """
 
 

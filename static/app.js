@@ -1139,10 +1139,11 @@ async function loadIntegrations() {
 
     document.getElementById("integrationsContent").innerHTML = `
       <div class="card">
-        <h2>方式 A：Streamable HTTP MCP（推荐 · 本地与群晖 NAS 通用）</h2>
+        <h2>方式 A：Streamable HTTP MCP（支持 OAuth 2.0 一键授权 &amp; API Key 双模式）</h2>
         <p class="hint" style="margin-top:6px">
-          只要本服务在运行（Windows 本机或群晖 Docker），所有支持远程 MCP 的 AI 工具（Codex / Claude Code / Antigravity / Cursor 等）均可通过统一地址直连：
-          <strong>${esc(d.mcp_http_url)}</strong> ｜ OpenAPI Swagger 文档：<a href="${esc(d.openapi_url)}" target="_blank">${esc(d.openapi_url)}</a>
+          统一地址：<strong>${esc(d.mcp_http_url)}</strong> ｜ OpenAPI 文档：<a href="${esc(d.openapi_url)}" target="_blank">${esc(d.openapi_url)}</a><br/>
+          • <strong>Gemini / Claude / ChatGPT 网页及客户端（OAuth 2.0 自动发现）</strong>：直接添加 MCP 地址 <code>${esc(d.mcp_http_url)}</code>，点击连接后会弹出 Nihongo Hub 授权页，粘贴你的 <code>NIHONGO_API_KEY</code> 点「确认授权」即可（自动支持 RFC 9728 + PKCE + 动态客户端注册，Token 有效期 30 天自动续期）。<br/>
+          • <strong>Codex / Claude Code / Antigravity（静态 Header 直连）</strong>：也可直接配置下方 JSON / TOML。
         </p>
         <h3>通用 MCP JSON 配置（Claude Code / Antigravity / Cursor 等）</h3>
         <div class="code-block" id="codeHttp">${esc(httpJson)}<button class="btn btn-sm btn-secondary copy-btn" onclick="copyById('codeHttp')">复制</button></div>

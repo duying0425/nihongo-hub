@@ -14,6 +14,7 @@ from app.config import API_KEY, BASE_DIR, PORT, PUBLIC_URL, STATIC_DIR
 from app.db import db_session, init_db
 from app.exam_generator import generate_auto_exam
 from app.mcp_server import build_mcp_server
+from app.oauth import create_oauth_router, verify_oauth_access_token
 from mcp.server.transport_security import TransportSecuritySettings
 from app.models import (
     AutoExamRequest,
@@ -51,13 +52,14 @@ from app.service import (
 
 
 class APIKeyASGIMiddleware:
-    """Pure ASGI API key middleware (avoids BaseHTTPMiddleware deadlock with Streamable HTTP MCP)."""
+    """Pure ASGI auth middleware supporting static API key AND MCP OAuth 2.0 Bearer tokens."""
 
-    def __init__(self, app: Any) -> None:
+    def __init__(self, app: Any, db_path: Path | None = None) -> None:
         self.app = app
+        self.db_path = db_path
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
-        if scope.get("type") != "http" or not API_KEY:
+        if scope.get("type") != "http" or scope.get("method") == "OPTIONS" or not API_KEY:
             await self.app(scope, receive, send)
             return
 
@@ -69,10 +71,23 @@ class APIKeyASGIMiddleware:
             bearer = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
             qs = parse_qs(scope.get("query_string", b"").decode("latin1"))
             query_key = (qs.get("api_key", [""])[0] or "").strip()
-            if API_KEY not in (header_key, bearer, query_key):
+
+            authorized = (API_KEY in (header_key, bearer, query_key)) or (
+                bool(bearer) and verify_oauth_access_token(bearer, db_path=self.db_path)
+            )
+            if not authorized:
+                # RFC 9728 WWW-Authenticate header so Gemini / Claude / ChatGPT auto-discover OAuth 2.0
+                if PUBLIC_URL and "localhost" not in PUBLIC_URL and "127.0.0.1" not in PUBLIC_URL:
+                    origin = PUBLIC_URL.rstrip("/")
+                else:
+                    proto = raw_headers.get("x-forwarded-proto") or scope.get("scheme", "http")
+                    host = raw_headers.get("x-forwarded-host") or raw_headers.get("host") or f"localhost:{PORT}"
+                    origin = f"{proto}://{host}"
+                www_auth = f'Bearer realm="nihongo-hub", resource_metadata="{origin}/.well-known/oauth-protected-resource"'
                 resp = JSONResponse(
                     status_code=401,
-                    content={"detail": "Unauthorized: invalid or missing API Key (X-API-Key / Bearer token)."},
+                    headers={"WWW-Authenticate": www_auth},
+                    content={"detail": "Unauthorized: provide X-API-Key, Bearer token, or connect via MCP OAuth 2.0."},
                 )
                 await resp(scope, receive, send)
                 return
@@ -109,9 +124,13 @@ def create_app(db_path: Path | None = None) -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["WWW-Authenticate", "Mcp-Session-Id"],
     )
 
-    app.add_middleware(APIKeyASGIMiddleware)
+    app.add_middleware(APIKeyASGIMiddleware, db_path=db_path)
+
+    # Mount MCP OAuth 2.0 (RFC 9728 / 8414 / 7591 + PKCE) endpoints for Gemini / Claude / ChatGPT connectors
+    app.include_router(create_oauth_router(db_path=db_path, api_key_getter=lambda: API_KEY))
 
     # Note: Streamable HTTP MCP app is mounted at "/" after all FastAPI routes so POST /mcp returns 200 directly without 307 redirect.
 
