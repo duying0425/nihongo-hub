@@ -772,3 +772,108 @@ def test_ai_guided_lesson_mode_and_mcp(temp_db: Path):
         dash = client.get("/api/v1/dashboard").json()
         assert dash["totals"]["lessons_completed"] == 1
         assert len(dash["recent_lessons"]) == 1
+
+
+def test_reorder_options_and_partial_web_resubmit_preserves_ai_grades(temp_db: Path):
+    """Reorder questions with options auto-grade cleanly and partial web resubmit keeps prior AI grades intact."""
+    ing = ingest_study_notes(
+        IngestRequest(
+            source_ai="gemini",
+            raw_input="彼は家に帰るか帰らないかのうちに眠ってしまった。",
+            items=[
+                KnowledgeItemInput(
+                    item_type="grammar",
+                    term="〜か〜ないかのうちに",
+                    jlpt_level="N2",
+                    meaning_zh="刚一……就……",
+                ),
+                KnowledgeItemInput(
+                    item_type="vocab",
+                    term="得意",
+                    reading="とくい",
+                    jlpt_level="N3",
+                    meaning_zh="擅长",
+                ),
+            ],
+        ),
+        db_path=temp_db,
+    )
+    gid = ing["receipt"]["created"][0]["id"]
+    vid = ing["receipt"]["created"][1]["id"]
+
+    exam = create_exam(
+        ExamCreateRequest(
+            title="排序题与局部重交测试",
+            source_ai="gemini",
+            questions=[
+                ExamQuestionCreate(
+                    question_type="single_choice",
+                    prompt="请选择「得意」的正确选项",
+                    options=["得意", "苦手", "普通", "簡単"],
+                    correct_answer="得意",
+                    knowledge_item_ids=[vid],
+                ),
+                ExamQuestionCreate(
+                    question_type="reorder",
+                    prompt="请将下列 4 个片段排成通顺的句子，并选出填入（ ★ ）位置的一项：",
+                    context_ja="彼は家に（ 1 ）（ 2 ）（ ★ ）（ 4 ）すぐにソファで眠ってしまった。",
+                    options=["コートも脱がず", "のうちに", "帰るか", "帰らないか"],
+                    correct_answer="のうちに",
+                    acceptable_answers=["のうちに", "B"],
+                    knowledge_item_ids=[gid],
+                ),
+            ],
+        ),
+        db_path=temp_db,
+    )
+    q1_id = exam["questions"][0]["id"]
+    q2_id = exam["questions"][1]["id"]
+
+    # 1. External AI grades only Q1 first (leaving Q2 ungraded -> submitted_pending_ai)
+    part = submit_exam_grading(
+        exam["id"],
+        ExamGradingRequest(
+            graded_by="gemini",
+            results=[
+                GradeQuestionResult(
+                    order_no=1,
+                    user_answer="A（得意）",
+                    is_correct=True,
+                    score=1.0,
+                    rating=4,
+                    ai_feedback="Gemini 精批：准确无误",
+                )
+            ],
+        ),
+        db_path=temp_db,
+    )
+    assert part is not None
+    assert part["status"] == "submitted_pending_ai"
+    assert part["summary"]["pending_subjective_order_nos"] == [2]
+
+    # 2. User now completes Q2 (reorder with options) on Web and submits
+    res = submit_web_exam(
+        exam["id"],
+        WebExamSubmitRequest(
+            answers=[
+                WebAnswerItem(question_id=q1_id, user_answer="A（得意）"),
+                WebAnswerItem(question_id=q2_id, user_answer="のうちに"),
+            ]
+        ),
+        db_path=temp_db,
+    )
+    assert res is not None
+    assert res["status"] == "graded"
+    assert res["score_percent"] == 100.0
+    # Q1 must retain Gemini's grade, feedback, and not be double-counted in FSRS
+    assert res["questions"][0]["graded_by"] == "gemini"
+    assert res["questions"][0]["ai_feedback"] == "Gemini 精批：准确无误"
+    assert res["questions"][0]["is_correct"] is True
+    assert get_knowledge_item(vid, db_path=temp_db)["review_count"] == 1
+    # Q2 reorder auto-graded correctly via option text
+    assert res["questions"][1]["graded_by"] == "system_auto"
+    assert res["questions"][1]["is_correct"] is True
+    assert get_knowledge_item(gid, db_path=temp_db)["correct_count"] == 1
+    # Prior summary transitions preserved & merged
+    upgraded_ids = {u["item_id"] for u in res["summary"]["upgraded"]}
+    assert vid in upgraded_ids and gid in upgraded_ids

@@ -411,7 +411,7 @@ def create_app(db_path: Path | None = None) -> FastAPI:
 
     @app.get("/")
     def serve_index() -> FileResponse:
-        return FileResponse(STATIC_DIR / "index.html")
+        return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-cache"})
 
     # Mount Streamable HTTP MCP app last so /mcp handles POST directly without 307 trailing-slash redirect
     app.mount("/", mcp_http_app)

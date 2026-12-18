@@ -215,7 +215,7 @@ def build_mcp_server() -> Any:
         questions 每项字段:
           - question_type: single_choice | reading | kanji | conjugation | fill_blank | reorder | translation | sentence_correction | short_answer
           - prompt (必填，严禁在题干或括号里剧透考点名称、错误定位、目标语法/答案提示！考点拆解请放 explanation),
-            context_ja, options ([str]), correct_answer, acceptable_answers ([str]), explanation (交卷后展示的解析), knowledge_item_ids ([int])
+            context_ja, options ([str], single_choice 与 reorder 排序题请把候选选项/片段放入 options), correct_answer, acceptable_answers ([str]), explanation (交卷后展示的解析), knowledge_item_ids ([int])
         """
         payload = ExamCreateRequest(
             title=title,

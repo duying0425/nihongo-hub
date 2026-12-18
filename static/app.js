@@ -832,6 +832,54 @@ async function openExamBooklet(examId) {
   }
 }
 
+function normalizeChoiceStr(str) {
+  return String(str ?? "")
+    .normalize("NFKC")
+    .trim()
+    .replace(/\s+/g, " ")
+    .toLowerCase();
+}
+
+function matchOptionAnswer(opt, idx, answer) {
+  const ans = normalizeChoiceStr(answer);
+  if (!ans) return false;
+  const normOpt = normalizeChoiceStr(opt);
+  if (ans === normOpt) return true;
+  const letter = String.fromCharCode(65 + idx).toLowerCase();
+  const num = String(idx + 1);
+  if (ans === letter || ans === num) return true;
+  const variants = [
+    `${letter}.${normOpt}`,
+    `${letter}. ${normOpt}`,
+    `${letter}、${normOpt}`,
+    `${letter}:${normOpt}`,
+    `${letter}: ${normOpt}`,
+    `${letter}(${normOpt})`,
+    `${letter} (${normOpt})`,
+    `${num}.${normOpt}`,
+    `${num}. ${normOpt}`,
+    `${num}、${normOpt}`,
+    `${num}(${normOpt})`,
+    `${num} (${normOpt})`,
+  ];
+  return variants.includes(ans);
+}
+
+function isSinglePickOptionsQuestion(q, isObj) {
+  if (!Array.isArray(q.options) || !q.options.length) return false;
+  if (q.question_type === "single_choice") return true;
+  if (!isObj) return false;
+  const corr = String(q.correct_answer ?? "").trim();
+  if (corr) {
+    return q.options.some((opt, idx) => matchOptionAnswer(opt, idx, corr));
+  }
+  if (q.question_type === "reorder") {
+    const text = `${q.prompt || ""} ${q.context_ja || ""}`;
+    return /★|选出|选择|哪一项|哪一个/.test(text);
+  }
+  return true;
+}
+
 function renderExamBooklet() {
   const exam = state.currentExam;
   const container = document.getElementById("examBookletContainer");
@@ -874,22 +922,24 @@ function renderExamBooklet() {
       const graded = q.graded_at !== null;
       const cardCls = graded ? (q.is_correct ? "is-ok" : "is-ng") : isPendingAi ? "is-pending" : "";
       const isObj = ["single_choice", "reading", "kanji", "conjugation", "fill_blank", "reorder"].includes(q.question_type);
+      const hasOptions = Array.isArray(q.options) && q.options.length > 0;
+      const useSinglePickOptions = isSinglePickOptionsQuestion(q, isObj);
 
       let inputHtml = "";
-      if (q.question_type === "single_choice" && q.options && q.options.length) {
+      if (useSinglePickOptions) {
         inputHtml = `<div class="options-list">
           ${q.options
             .map((opt, idx) => {
               const letter = String.fromCharCode(65 + idx);
-              const sel = val === opt;
+              const sel = matchOptionAnswer(opt, idx, val);
               let extraCls = sel ? "selected" : "";
               if (graded) {
-                if (opt === q.correct_answer) extraCls = "correct-opt";
+                if (matchOptionAnswer(opt, idx, q.correct_answer)) extraCls = "correct-opt";
                 else if (sel && !q.is_correct) extraCls = "wrong-opt";
               }
               return `<div class="option-item ${extraCls}" onclick="${graded ? "" : `pickOption(${q.id}, ${idx})`}">
                 <span class="opt-letter">${letter}</span>
-                <span>${esc(opt)}</span>
+                <span class="jp">${esc(opt)}</span>
               </div>`;
             })
             .join("")}
@@ -911,12 +961,49 @@ function renderExamBooklet() {
             : ""
         }`;
       } else if (isObj) {
-        inputHtml = `<input type="text" class="input full-width jp" style="font-size:16px" ${graded ? "disabled" : ""}
+        const bankHtml = hasOptions
+          ? `<div class="option-bank">
+              <div class="option-bank-head">
+                <span class="muted">${q.question_type === "reorder" ? "候选片段（可点击按顺序填入，也可直接输入）：" : "候选参考项（点击填入）："}</span>
+                ${
+                  !graded && val
+                    ? `<button type="button" class="btn btn-sm btn-ghost" onclick="clearOption(${q.id})">✕ 清空</button>`
+                    : ""
+                }
+              </div>
+              <div class="option-bank-chips">
+                ${q.options
+                  .map((opt, idx) => {
+                    const letter = String.fromCharCode(65 + idx);
+                    return `<button type="button" class="option-chip jp" ${graded ? "disabled" : ""} onclick="appendOptionFragment(${q.id}, ${idx})">
+                      <span class="opt-letter">${letter}</span>
+                      <span>${esc(opt)}</span>
+                    </button>`;
+                  })
+                  .join("")}
+              </div>
+            </div>`
+          : "";
+        inputHtml = `${bankHtml}<input type="text" id="q-input-${q.id}" class="input full-width jp" style="font-size:16px" ${graded ? "disabled" : ""}
           value="${esc(val)}" placeholder="输入你的日语答案..." oninput="setDraftAnswer(${q.id}, this.value)" />`;
       } else {
         // Subjective: textarea + optional reveal reference & self-rate OR leave for AI
         const sr = state.draftSelfRatings[q.id];
+        const refBankHtml = hasOptions
+          ? `<div class="option-bank">
+              <div class="option-bank-head"><span class="muted">参考候选片段：</span></div>
+              <div class="option-bank-chips">
+                ${q.options
+                  .map((opt, idx) => {
+                    const letter = String.fromCharCode(65 + idx);
+                    return `<span class="option-chip readonly jp"><span class="opt-letter">${letter}</span><span>${esc(opt)}</span></span>`;
+                  })
+                  .join("")}
+              </div>
+            </div>`
+          : "";
         inputHtml = `
+          ${refBankHtml}
           <textarea class="textarea jp" rows="3" ${graded ? "disabled" : ""}
             placeholder="输入你的作答（交卷时可下方自评，也可留空自评后直接让 Claude / Codex / Gemini 精批）..."
             oninput="setDraftAnswer(${q.id}, this.value)">${esc(val)}</textarea>
@@ -958,7 +1045,9 @@ function renderExamBooklet() {
           ${q.explanation ? `\n解析：${esc(q.explanation)}` : ""}
         </div>`;
       } else if (isPendingAi) {
-        feedbackHtml = `<div class="feedback-box pending">⏳ 已保存你的作答，等待外部 AI 批改并回写。</div>`;
+        feedbackHtml = (q.user_answer || "").trim()
+          ? `<div class="feedback-box pending">⏳ 已保存你的作答，等待外部 AI 批改并回写。</div>`
+          : `<div class="feedback-box pending">📝 此题尚未作答/批改，完成后可点击右侧提交，或发给外部 AI 批改。</div>`;
       }
 
       // Only reveal linked knowledge items AFTER grading so prompts don't leak answers during the exam
@@ -1037,12 +1126,23 @@ window.pickOption = function (qid, optIndex) {
   const q = state.currentExam.questions.find((x) => x.id === qid);
   if (!q) return;
   const picked = q.options[optIndex];
-  if (state.draftAnswers[qid] === picked) {
+  if (matchOptionAnswer(picked, optIndex, state.draftAnswers[qid])) {
     delete state.draftAnswers[qid];
   } else {
     state.draftAnswers[qid] = picked;
   }
   renderExamBooklet();
+};
+
+window.appendOptionFragment = function (qid, optIndex) {
+  const q = state.currentExam.questions.find((x) => x.id === qid);
+  if (!q || !q.options) return;
+  const frag = q.options[optIndex] || "";
+  const cur = state.draftAnswers[qid] || "";
+  state.draftAnswers[qid] = cur ? `${cur}${frag}` : frag;
+  renderExamBooklet();
+  const inp = document.getElementById(`q-input-${qid}`);
+  if (inp) inp.focus();
 };
 
 window.clearOption = function (qid) {
@@ -1147,6 +1247,21 @@ async function loadMistakes() {
 
             <div class="q-prompt" style="margin-bottom:8px">${esc(m.prompt)}</div>
             ${m.context_ja ? `<div class="q-context">${esc(m.context_ja)}</div>` : ""}
+            ${
+              Array.isArray(m.options) && m.options.length
+                ? `<div class="mistake-options">
+                    ${m.options
+                      .map((opt, idx) => {
+                        const letter = String.fromCharCode(65 + idx);
+                        const isRightOpt = matchOptionAnswer(opt, idx, m.correct_answer);
+                        const isWrongUserOpt = !isRightOpt && matchOptionAnswer(opt, idx, m.user_answer);
+                        const cls = isRightOpt ? "is-right" : isWrongUserOpt ? "is-wrong" : "";
+                        return `<span class="mistake-opt-pill jp ${cls}"><strong>${letter}.</strong> ${esc(opt)}</span>`;
+                      })
+                      .join("")}
+                  </div>`
+                : ""
+            }
 
             <div class="ans-compare">
               <div class="ans-box wrong"><strong>你的作答：</strong><span class="jp">${esc(m.user_answer || "（未作答）")}</span></div>

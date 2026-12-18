@@ -1465,9 +1465,18 @@ def _check_objective_match(user_answer: str, correct_answer: str, acceptable: li
         for idx, opt in enumerate(options):
             letter = chr(ord("A") + idx)
             if normalize_answer_str(opt) == normalize_answer_str(correct_answer):
-                targets.extend([letter, str(idx + 1), f"{letter}.{opt}", f"{letter}. {opt}"])
+                targets.extend(
+                    [
+                        letter,
+                        str(idx + 1),
+                        f"{letter}.{opt}",
+                        f"{letter}. {opt}",
+                        f"{letter}({opt})",
+                        f"{letter}（{opt}）",
+                    ]
+                )
             elif normalize_answer_str(correct_answer) in (letter.lower(), str(idx + 1)):
-                targets.append(opt)
+                targets.extend([opt, f"{letter}.{opt}", f"{letter}. {opt}", f"{letter}({opt})", f"{letter}（{opt}）"])
     norm_targets = {normalize_answer_str(t) for t in targets if normalize_answer_str(t)}
     if ua in norm_targets:
         return True
@@ -1499,10 +1508,19 @@ def submit_web_exam(
 
         graded_count = 0
         correct_count = 0
+        score_sum = 0.0
 
         for qr in qrows:
             qd = dict(qr)
             qid = qd["id"]
+            if qd["graded_at"] is not None:
+                # Preserve already-graded questions (e.g. earlier AI or web grading on partial exam)
+                graded_count += 1
+                if qd["is_correct"]:
+                    correct_count += 1
+                score_sum += float(qd["score"] or 0.0)
+                continue
+
             ans_obj = answer_map.get(qid)
             user_answer = (ans_obj.user_answer if ans_obj else (qd["user_answer"] or "")).strip()
             self_rating = ans_obj.self_rating if ans_obj else None
@@ -1546,7 +1564,6 @@ def submit_web_exam(
                 pending_subjective.append(qd["order_no"])
                 continue
 
-            already_graded = qd["graded_at"] is not None
             conn.execute(
                 """
                 UPDATE exam_questions
@@ -1559,50 +1576,54 @@ def submit_web_exam(
             graded_count += 1
             if is_ok:
                 correct_count += 1
+            score_sum += float(score)
 
-            # Avoid double-counting FSRS if resubmitted after already graded
-            if not already_graded:
-                for item_id in linked_ids:
-                    irow = conn.execute("SELECT * FROM knowledge_items WHERE id = ?", (item_id,)).fetchone()
-                    if not irow:
-                        continue
-                    outcome = apply_review(
-                        dict(irow),
-                        rating=rating,
-                        recall_depth=qd["recall_depth"],
-                        now=now_dt,
-                        settings=cfg,
-                    )
-                    _persist_mastery_outcome(
-                        conn,
-                        item_id=item_id,
-                        outcome=outcome,
-                        rating=rating,
-                        recall_depth=qd["recall_depth"],
-                        source="exam",
-                        exam_id=exam_id,
-                        question_id=qid,
-                        note=f"考卷 #{exam_id} 第{qd['order_no']}题：{outcome.reason}",
-                        now=now,
-                    )
-                    transitions.append(
-                        {
-                            "item_id": item_id,
-                            "term": irow["term"],
-                            "reading": irow["reading"],
-                            "event": outcome.transition_event,
-                            "prev_status": outcome.prev_status,
-                            "new_status": outcome.new_status,
-                            "new_proficiency": outcome.new_proficiency,
-                            "new_stability_days": outcome.new_stability,
-                            "next_review_at": outcome.next_review_at,
-                            "reason": outcome.reason,
-                        }
-                    )
+            for item_id in linked_ids:
+                irow = conn.execute("SELECT * FROM knowledge_items WHERE id = ?", (item_id,)).fetchone()
+                if not irow:
+                    continue
+                outcome = apply_review(
+                    dict(irow),
+                    rating=rating,
+                    recall_depth=qd["recall_depth"],
+                    now=now_dt,
+                    settings=cfg,
+                )
+                _persist_mastery_outcome(
+                    conn,
+                    item_id=item_id,
+                    outcome=outcome,
+                    rating=rating,
+                    recall_depth=qd["recall_depth"],
+                    source="exam",
+                    exam_id=exam_id,
+                    question_id=qid,
+                    note=f"考卷 #{exam_id} 第{qd['order_no']}题：{outcome.reason}",
+                    now=now,
+                )
+                transitions.append(
+                    {
+                        "item_id": item_id,
+                        "term": irow["term"],
+                        "reading": irow["reading"],
+                        "event": outcome.transition_event,
+                        "prev_status": outcome.prev_status,
+                        "new_status": outcome.new_status,
+                        "new_proficiency": outcome.new_proficiency,
+                        "new_stability_days": outcome.new_stability,
+                        "next_review_at": outcome.next_review_at,
+                        "reason": outcome.reason,
+                    }
+                )
 
         exam_status = "submitted_pending_ai" if pending_subjective else "graded"
-        score_pct = round(100.0 * correct_count / max(1, graded_count), 1) if graded_count > 0 else None
-        summary = _build_grading_summary(transitions, pending_subjective)
+        score_pct = round(100.0 * score_sum / max(1, graded_count), 1) if graded_count > 0 else None
+        existing_summary = {}
+        try:
+            existing_summary = json.loads(erow["summary_json"] or "{}")
+        except Exception:
+            pass
+        summary = _build_grading_summary(transitions, pending_subjective, merge_prev=existing_summary)
 
         conn.execute(
             """
